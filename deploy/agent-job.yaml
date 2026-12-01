@@ -110,8 +110,10 @@ spec:
             # Tuning first, credentials second. envFrom applies in order, so a
             # Secret always wins over a ConfigMap anyone with edit rights can
             # change -- a tuning knob must never be able to swap a credential.
+            # __TUNING__ is `envbuild-tuning` unless a pass names another, so two
+            # passes can run side by side on different models (fresh-2: luna vs sol).
             - configMapRef:
-                name: envbuild-tuning
+                name: __TUNING__
                 optional: true
             - secretRef:
                 name: envbuild-llm

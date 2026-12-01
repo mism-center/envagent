@@ -10,7 +10,8 @@
 # Env: OUT (log dir, default ~/.cache/envbuild/<run-id> -- not /tmp, which a
 #      reboot empties mid-pass), MODELS_PVC (default envbuild-bench-models),
 #      CAP (seconds per Job, default 7200), NO_MEMORY=1 (search trial: the
-#      Job ignores remembered specs), NS (namespace, default `default`).
+#      Job ignores remembered specs), NS (namespace, default `default`),
+#      TUNING (the tuning ConfigMap -- AI_MODEL etc. -- default envbuild-tuning).
 set -uo pipefail
 [ $# -ge 2 ] || { echo "usage: $0 <run-id> <agent-image@digest> [model ...]" >&2; exit 2; }
 : "${KUBECONFIG:?export KUBECONFIG first}"
@@ -34,6 +35,7 @@ for n in $MODELS; do
       -e "s|__MODEL_REPO__|/models/bench-$n/1.0|g" -e "s|__ANNOTATION__||g" \
       -e "s|__MODELS_PVC__|${MODELS_PVC:-envbuild-bench-models}|g" -e "s|__AGENT_IMAGE__|$IMG|g" \
       -e "s|__RUN_ID__|$RUN_ID|g" -e "s|__NO_MEMORY__|${NO_MEMORY:-0}|g" -e "s|__CAP__|$CAP|g" \
+      -e "s|__TUNING__|${TUNING:-envbuild-tuning}|g" \
       "$REPO/deploy/agent-job.yaml" > "$OUT/.job.yaml"
   # A launch that cannot reach the API is retried: a dropped network on the
   # launching machine is not a reason to end the pass (aks-holdout-7).
