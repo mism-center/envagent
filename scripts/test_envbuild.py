@@ -3092,6 +3092,10 @@ def _l3_no_trace():
     assert driver.verdict_refusal("escalated", st) is None                 # an honest close stays open
     st["last"]["l3_claim"] = "ran clean; no declared file outputs to verify"
     assert driver.verdict_refusal("verified", st) is None
+    # The attempt's hint agrees with the verdict (explore-sbml-3 was told "close verified" over silence).
+    assert "will be refused" in driver.attempt_next("j", False, silent.notes["l3_claim"])
+    assert "--status verified" in driver.attempt_next("j", False, "ran clean; no declared file outputs to verify")
+    assert "rehearsal" in driver.attempt_next("j", True, None)
 
 @check("live: a driver killed mid-round never reuses a step number already on disk (explore-sbml-2: Azure Files refused the rename)")
 def _live_step_number_from_disk():

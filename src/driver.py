@@ -1387,13 +1387,9 @@ def cmd_attempt(args, cfg) -> None:
         out.update({"live": True, "live_round": state["live_rounds"], "charged": False,
                     "steps_run": build.vertices_total, "steps_reused": build.cache_hits,
                     "live_rounds_left": max_live - state["live_rounds"]})
-    if ok and live:
-        out["next"] = ("The scratch container passes L3. That is a rehearsal, not a result: run "
-                       f"`envbuild attempt --job-id {state['job_id']}` now for the clean build "
-                       "and the network-denied ladder the verdict rests on.")
-    elif ok:
-        out["next"] = ("Verified through L3. Close the job with "
-                       f"`envbuild verdict --job-id {state['job_id']} --status verified`.")
+    if ok:
+        out["l3_claim"] = row["l3_claim"]
+        out["next"] = attempt_next(state["job_id"], live, row["l3_claim"])
     else:
         out["classification"] = cls.to_dict()
         out["forbidden"] = state["forbidden"]
@@ -1743,6 +1739,21 @@ def _write_verdict(cfg, state, status: str, reason: str) -> dict:
     state["closed"] = True
     save_state(cfg, state)
     return written
+
+
+def attempt_next(job_id: str, live: bool, l3_claim: str | None) -> str:
+    """What to do after an attempt that passed L3. It must agree with
+    `verdict_refusal`: explore-sbml-3 was told "close verified" over a silent
+    run that the verdict would then refuse."""
+    if live:
+        return ("The scratch container passes L3. That is a rehearsal, not a result: run "
+                f"`envbuild attempt --job-id {job_id}` now for the clean build "
+                "and the network-denied ladder the verdict rests on.")
+    if str(l3_claim or "").startswith("weak"):
+        return (f"L3 passed only weakly ({l3_claim}); `verified` will be refused. Make the example "
+                "show its result (SET_ENTRYPOINT to a documented or annotated run that prints or "
+                "writes it), or close failed/escalated with that reason.")
+    return f"Verified through L3. Close the job with `envbuild verdict --job-id {job_id} --status verified`."
 
 
 def verdict_refusal(status: str, state: dict) -> str | None:
