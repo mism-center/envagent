@@ -100,6 +100,40 @@ def _clean(cmd: str) -> str:
     return cmd.strip()
 
 
+def _toks(command: str) -> list[str]:
+    try:
+        return shlex.split(command or "")
+    except ValueError:
+        return (command or "").split()
+
+
+def has_placeholder(command: str) -> bool:
+    """A documentation blank (`<SLUG>`, `[workflow id]`) outside inline code.
+    The argument of `-c`/`-e` is code, where `sys.argv[1]` is an index, not a
+    blank (explore-sbml-1: the annotator's libroadrunner one-liner)."""
+    t = _toks(command)
+    return any(_PLACEHOLDER.search(x) for i, x in enumerate(t) if not (i and t[i - 1] in ("-c", "-e")))
+
+
+_HOLE = re.compile(r"<([A-Za-z_][\w ]*)>")
+
+
+def fill_placeholders(command: str, arguments: list) -> str:
+    """`... <MODEL> <END_TIME>` with the annotation's positional `arguments`
+    defaults: by name when one matches, else in position order. Unchanged when
+    any blank has no default -- a guessed value is worse than a refusal."""
+    holes = _HOLE.findall(command or "")
+    pos = sorted((a for a in arguments or [] if isinstance(a, dict) and (a.get("position") or 0) >= 1),
+                 key=lambda a: a["position"])
+    by_name = {str(a.get("name")).strip("<>"): a for a in pos}
+    picks = [by_name.get(h) or (pos[i] if i < len(pos) else None) for i, h in enumerate(holes)]
+    if not holes or any(a is None or a.get("default") in (None, "") for a in picks):
+        return command
+    for h, a in zip(holes, picks):
+        command = command.replace(f"<{h}>", shlex.quote(str(a["default"])), 1)
+    return command
+
+
 def _file_token(command: str) -> str | None:
     """The script a command runs, if it names one: `python a/b.py --x` -> a/b.py."""
     try:
@@ -129,7 +163,7 @@ def _from_readme(root: Path, text: str, source: str) -> list[dict]:
             if f and not (root / f).exists():
                 continue                              # documented but gone; not runnable
             out.append({"command": cmd, "source": source, "tier": _tier(cmd, source),
-                        "file": f, "placeholders": bool(_PLACEHOLDER.search(cmd))})
+                        "file": f, "placeholders": has_placeholder(cmd)})
     return out
 
 
@@ -384,7 +418,7 @@ def check_annotation(root: str | Path, ann: dict, examples: list[dict]) -> list[
             findings.append({"code": "file_missing", "entry": cmd, "detail": f"{f} does not exist in the repo",
                              "suggestion": near[0] if near else None})
             continue
-        if _PLACEHOLDER.search(cmd):
+        if has_placeholder(cmd):
             concrete = [e["command"] for e in examples
                         if e.get("file") == f and not e["placeholders"]]
             findings.append({"code": "placeholder_args", "entry": cmd,
@@ -406,21 +440,35 @@ def check_annotation(root: str | Path, ann: dict, examples: list[dict]) -> list[
     return findings
 
 
+def annotated_run(template: str, command: str) -> bool:
+    """`command` is the annotation's entry `template` run as written, with
+    batch flags added or its `<BLANK>`s filled: same program, and every
+    concrete template token present. `xppaut -silent x.ode` is the annotated
+    `xppaut x.ode`; `cat x.ode` is not."""
+    a, b = _toks(template), _toks(command)
+    return bool(a and b) and a[0] == b[0] and all(t in b for t in a[1:] if not _HOLE.fullmatch(t))
+
+
 def grounded(root: str | Path, command: str, examples: list[dict],
-             code_path: str = "/model") -> str | None:
+             code_path: str = "/model", annotated: list[str] = ()) -> str | None:
     """Why a SET_ENTRYPOINT argument is refused, or None when it is grounded:
-    either a discovered example, or a command whose script exists in the repo
-    with no placeholders. A script given as its in-container absolute path
+    a discovered example, one of the approved annotation's own entry points
+    (`annotated`, see `annotated_run`), or a command whose script exists in the
+    repo with no placeholders. A script given as its in-container absolute path
     (`python /model/scripts/x.py`) is checked as `scripts/x.py` -- that is the
     natural way to write it once the code is mounted, and refusing it cost two
-    jobs their budget in the first rev-4 pass."""
+    jobs their budget in the first rev-4 pass. explore-sbml-1: a simulator run
+    on a model file (`octave-cli x.m`, `xppaut -silent x.ode`) names no script,
+    so before the annotation counted, its listed alternatives were refused."""
     root = Path(root)
     c = re.sub(r"\s+", " ", (command or "").strip())
     if not is_command(c):
         return "not a runnable command"
-    if _PLACEHOLDER.search(c):
+    if has_placeholder(c):
         return "contains a placeholder argument; pick concrete values the README uses"
     if any(re.sub(r"\s+", " ", e["command"]) == c for e in examples):
+        return None
+    if any(annotated_run(t, c) for t in annotated if t):
         return None
     f = _file_token(c)
     if f is None:

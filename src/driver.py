@@ -453,6 +453,9 @@ def _dist_key(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+_APT_NAME = re.compile(r"[a-z0-9][a-z0-9+.\-]+")    # Debian policy 5.6.1
+
+
 def draft_spec(ev: dict, ann: dict, choice, digest: str, builder_version: str) -> EnvSpec:
     """A first spec from evidence alone. The agent refines it per specs/synthesis.md.
 
@@ -464,7 +467,13 @@ def draft_spec(ev: dict, ann: dict, choice, digest: str, builder_version: str) -
         deps = list(ann.get("declared_deps") or []) or list((ev.get("r") or {}).get("deps") or [])
     if choice.pkg_manager == "mamba":
         deps = list((ev.get("conda") or {}).get("deps") or deps)
-    apt = set(list(ann.get("system_deps") or []) + list(ev["system_hints"]["apt"]))
+    # The annotation's `system` list names tools, and not every tool is a Debian
+    # package (`CopasiSE`, explore-sbml-1). apt names are lowercase; anything
+    # else fails the whole build at L0 and no typed action removes an apt
+    # package, so it is dropped here and reported like any other dropped dep.
+    sys_deps = list(ann.get("system_deps") or [])
+    bad_apt = [d for d in sys_deps if not _APT_NAME.fullmatch(str(d))]
+    apt = set([d for d in sys_deps if d not in bad_apt] + list(ev["system_hints"]["apt"]))
     c = ev.get("compiled") or {}
     if choice.pkg_manager == "pip" and choice.install_mode == "installed" and (
             c.get("ext_modules") or c.get("pyx") or c.get("build_requires_compiler")):
@@ -602,7 +611,7 @@ def draft_spec(ev: dict, ann: dict, choice, digest: str, builder_version: str) -
         else:
             keep.append(d)
     deps = keep
-    draft_spec.dropped_deps = dropped
+    draft_spec.dropped_deps = dropped + bad_apt
 
     return EnvSpec(
         base_image=choice.base_image,
@@ -855,7 +864,7 @@ def cmd_init(args, cfg) -> None:
                          "entry": str(d), "suggestion": None,
                          "detail": ("names a toolchain no Phase 0 base provides; if the model needs it, "
                                     "the honest verdict is escalated (UNSUPPORTED_TOOLCHAIN)" if tool
-                                    else "not a package spec; dropped from pkg_specs")})
+                                    else "not a package spec (or, from `system`, not a Debian package name); dropped from the draft")})
     if getattr(draft_spec, "lock_pins", None):
         findings.append({"code": "lockfile_honoured", "entry": (ev.get("lockfile") or {}).get("file"),
                          "suggestion": None,
@@ -1442,8 +1451,10 @@ def cmd_patch(args, cfg) -> None:
         # every change is recorded as a proposal against the annotation. After
         # two, the honest answer is ENTRYPOINT_UNKNOWN -> submitter, with the
         # findings attached.
+        ann_eps = (state.get("annotation") or {}).get("entry_points") or []
         why = examples_mod.grounded(state["repo"], args.arg or "", state.get("examples") or [],
-                                    code_path=state["spec"]["mount"]["code_path"])
+                                    code_path=state["spec"]["mount"]["code_path"],
+                                    annotated=[e.get("command_template") or e.get("command") or "" for e in ann_eps])
         if why:
             die(f"SET_ENTRYPOINT refused: {why}", code=3,
                 examples=[e["command"] for e in (state.get("examples") or [])[:10]],

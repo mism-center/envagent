@@ -36,7 +36,9 @@ The command L3 runs is chosen in this order and its origin is recorded on
 every row as `entrypoint_source`:
 
 1. the annotation's first entry that is a real command with an existing script
-   and no placeholders — `annotation` (human-reviewed, so it wins when usable);
+   and no placeholders — `annotation` (human-reviewed, so it wins when usable).
+   A `<BLANK>` whose `arguments` entry has a default is filled from it first;
+   `-c`/`-e` inline code is not read for placeholders;
 2. else the repo's first smoke example — `repo_example`, recorded as a
    correction of the annotation;
 3. else nothing — `none`; the job ends `ENTRYPOINT_UNKNOWN → submitter` with
@@ -50,9 +52,12 @@ recorded correction.
 `SET_ENTRYPOINT <command>` is a typed action like any other (one per attempt,
 `--why`, forbidden triples), with two extra rules the driver enforces:
 
-- **Grounded or refused.** The argument must be an item of `evidence.examples`
-  or name a script that exists in the repo, with no placeholders
-  (`examples.grounded`). The agent cannot invent an entry point.
+- **Grounded or refused.** The argument must be an item of `evidence.examples`,
+  one of the annotation's own entry points (the same program with every
+  annotated token, so batch flags such as `xppaut -silent` and other values
+  for its `<BLANK>`s are allowed), or name a script that exists in the repo,
+  with no placeholders (`examples.grounded`). The agent cannot invent an entry
+  point: `cat model.ode` names an existing file but is not an annotated run.
 - **At most two per job.** After that the honest verdict is `failed`
   (`ENTRYPOINT_UNKNOWN`), and the submitter gets the findings and both tried
   entries — which is a far more useful "back to submitter" than a bare class.

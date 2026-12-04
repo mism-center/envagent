@@ -744,10 +744,15 @@ def read_annotation(path: str | Path) -> dict:
         if not isinstance(e, dict):
             continue
         own = _unwrap(e.get("expected_runtime_s"))
+        template, args = _unwrap(e.get("command")), _unwrap(e.get("arguments")) or []
         entries.append({
             "name": _unwrap(e.get("name")),
-            "command": _unwrap(e.get("command")),
-            "arguments": _unwrap(e.get("arguments")) or [],
+            # `<MODEL> <END_TIME>` filled from the entry's own `arguments`
+            # defaults, so an annotated entry with every blank defaulted is a
+            # runnable command; `command_template` keeps what the annotator wrote.
+            "command": examples_mod.fill_placeholders(template, args) if isinstance(template, str) else template,
+            "command_template": template,
+            "arguments": args,
             "default_output_location": _unwrap(e.get("default_output_location")),
             "expected_runtime_s": float(own) if own not in (None, "") else typical,
         })

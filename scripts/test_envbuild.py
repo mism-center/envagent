@@ -3018,6 +3018,60 @@ def _bench_files_parse():
             for k, v in d["models"].items():
                 assert "buildable" in v and "example" in v, (f.name, k)
 
+# ---------------------------------------------------------------- explore-sbml-1 (annotated SBML entries)
+RR = ("python -c \"import roadrunner,sys; print(roadrunner.RoadRunner(sys.argv[1]).simulate(0, "
+      "float(sys.argv[2]), 1000))\" <MODEL> <END_TIME>")
+RR_ARGS = [{"name": "MODEL", "default": "Malinzi2018.xml", "position": 1},
+           {"name": "END_TIME", "default": 10.0, "position": 2}]
+
+@check("examples: `sys.argv[1]` inside `python -c` code is not a placeholder; `<SLUG>` outside it is")
+def _ex_placeholder_inline_code():
+    assert not examples.has_placeholder("python -c \"import sys; print(sys.argv[1])\" model.xml")
+    assert not examples.has_placeholder("Rscript -e 'x <- c(1,2)[1]'")
+    assert examples.has_placeholder("python run.py <SLUG>") and examples.has_placeholder(RR)
+
+@check("examples: annotated `<BLANK>`s are filled from `arguments` defaults; one without a default stays unfilled")
+def _ex_fill_placeholders():
+    filled = examples.fill_placeholders(RR, RR_ARGS)
+    assert filled.endswith(" Malinzi2018.xml 10.0") and not examples.has_placeholder(filled), filled
+    by_pos = examples.fill_placeholders("run <A> <B>", [{"name": "x", "default": 2, "position": 2},
+                                                         {"name": "y", "default": 1, "position": 1}])
+    assert by_pos == "run 1 2", by_pos
+    assert examples.fill_placeholders(RR, [RR_ARGS[0], {"name": "END_TIME", "default": None, "position": 2}]) == RR
+
+@check("examples: SET_ENTRYPOINT to an annotated entry is grounded, with batch flags or other blank values; an unannotated command on the same file is not (explore-sbml-1)")
+def _ex_grounded_annotated():
+    root = _repo({"k.ode": "", "k-octave.m": "", "Malinzi2018.xml": ""})
+    ann = ["xppaut k.ode", "octave-cli k-octave.m", RR]
+    assert examples.grounded(root, "octave-cli k-octave.m", [], annotated=ann) is None
+    assert examples.grounded(root, "xppaut -silent k.ode", [], annotated=ann) is None
+    rr = examples.fill_placeholders(RR, RR_ARGS).replace(" 10.0", " 0.05")
+    assert examples.grounded(root, rr, [], annotated=ann) is None, rr
+    assert examples.grounded(root, "cat k.ode", [], annotated=ann)                  # same file, not the annotated run
+    assert examples.grounded(root, "xppaut -silent k.ode", [])                       # no annotation: still refused
+
+@check("evidence: an annotated entry whose blanks all have defaults reads as a runnable command; init picks it")
+def _e_annotation_filled():
+    d = Path(tempfile.mkdtemp())
+    (d / "execution.yaml").write_text(json.dumps({"execution": {"entry_points": [
+        {"command": RR, "arguments": RR_ARGS}, {"command": "CopasiSE Malinzi2018.cps", "arguments": []}]}}))
+    ann = evidence.read_annotation(d)
+    ep = ann["entry_points"][0]
+    assert ep["command_template"] == RR and ep["command"].endswith("Malinzi2018.xml 10.0"), ep
+    root = _repo({"Malinzi2018.xml": "", "Malinzi2018.cps": ""})
+    findings = examples.check_annotation(root, ann, [])
+    assert not any(f["code"] == "placeholder_args" for f in findings), findings
+    assert driver.choose_entry(ann, {"examples": []}, findings)[0] == ep["command"]
+
+@check("draft_spec: an annotation `system` name that is not a Debian package (`CopasiSE`) is dropped with a finding, not handed to apt")
+def _d_draft_apt_names():
+    root = _repo({"model.xml": "<sbml/>"})
+    ev = evidence.scan(root)
+    ann = {"system_deps": ["xppaut", "CopasiSE"]}
+    s = driver.draft_spec(ev, ann, baseselect.select(ev, ann), "sha256:" + "a" * 64, "kaniko")
+    assert "xppaut" in s.apt_packages and "CopasiSE" not in s.apt_packages, s.apt_packages
+    assert "CopasiSE" in driver.draft_spec.dropped_deps, driver.draft_spec.dropped_deps
+
 # ---------------------------------------------------------------- report
 if __name__ == "__main__":
     for line in PASSED:
