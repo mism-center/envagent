@@ -1356,7 +1356,8 @@ def cmd_attempt(args, cfg) -> None:
     state["last"] = {"attempt": attempt_no, "reached": reached, "ok": ok,
                      "failure_class": cls.failure_class if cls else None,
                      "failed_rung": None if ok else rung_failed,
-                     "image_ref": build.image_ref, "image_digest": build.image_digest, "live": live}
+                     "image_ref": build.image_ref, "image_digest": build.image_digest, "live": live,
+                     "l3_claim": row["l3_claim"]}
     state["patched_since_attempt"] = False
     if not live:
         resolve_corrections(state, reached, ok, cls.failure_class if cls else None)
@@ -1630,7 +1631,8 @@ def cmd_reverify(args, cfg) -> None:
     state["last"] = {"attempt": state["attempt"], "reached": lad.reached,
                      "ok": lad.failed_at is None, "failure_class": None,
                      "failed_rung": lad.failed_at, "image_ref": ref,
-                     "image_digest": (state.get("best") or {}).get("image_digest")}
+                     "image_digest": (state.get("best") or {}).get("image_digest"),
+                     "l3_claim": (lad.notes or {}).get("l3_claim")}
     save_state(cfg, state)
     emit({"ok": lad.failed_at is None, "job_id": state["job_id"],
           "image_ref": ref, "code_revision": state["code_revision"],
@@ -1754,6 +1756,12 @@ def verdict_refusal(status: str, state: dict) -> str | None:
         return ("status 'verified' needs a clean attempt that passed L3: the last run was "
                 + ("a live rehearsal" if last.get("live") else "not a pass")
                 + f". Run `envbuild attempt --job-id {job}` first.")
+    if status == "verified" and str(last.get("l3_claim") or "").startswith("weak"):
+        # A banner or a silent exit 0 proves the image, not the example
+        # (O2; explore-sbml-2 biomd3 verified on an export that never ran).
+        return (f"status 'verified' refused: L3 passed only weakly ({last['l3_claim']}). Run the "
+                f"example so it shows its work (output files or printed results), pick another "
+                f"documented example, or close as failed/escalated with that reason.")
     if status in ("failed", "escalated") and last.get("live"):
         # smoke-rev5.1: membrane-actin escalated from live round 7 with no image
         # ever built, recorded L0 -- a lead, not a result.

@@ -273,6 +273,10 @@ Read on demand, not up front:
   (with `entrypoint_source`). If L2/L3 shows the chosen example is wrong,
   `SET_ENTRYPOINT` to a listed example or another annotated entry point — grounded or it is refused, two per
   job — and say why. Never invent an entry point. See `specs/success_criteria.md`.
+- **A run must show its work.** An L3 whose `l3_claim` starts with `weak` (a
+  usage banner, or exit 0 with no output and no files) cannot close `verified`;
+  the driver refuses it. Make the example print or write its result, pick
+  another documented example, or close failed/escalated saying so.
 - **The lockfile is part of the result.** After L1 the attempt result carries
   `lockfile` (what the image actually contains, hashed). Quote its `sha256` in
   the verdict reason for a `verified` job.

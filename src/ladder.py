@@ -506,8 +506,16 @@ def climb(verifier, image_ref: str, code_ref: str, spec: EnvSpec, entry: dict,
                                 + (" (harvested from the writable copy)" if spec.mount.writable_copy else "")
                                 if listing else "ran clean; no declared file outputs to verify")
     # The verifier hands back the merged pod log as stderr, so read both.
-    if not listing and usage_only((r3.stdout or "") + "\n" + (r3.stderr or "")):
+    log = (r3.stdout or "") + "\n" + (r3.stderr or "")
+    if not listing and usage_only(log):
         result.notes["l3_claim"] = "weak: exit 0 but printed only a usage banner; the example did not run"
+    elif not listing and not log.strip():
+        # explore-sbml-2: `octave-cli BIOMD0000000003-octave.m` defines main()
+        # and never calls it -- exit 0, silence, nothing simulated. A run that
+        # leaves no trace cannot be told from one that did nothing.
+        # ponytail: noise-only output (a shutdown warning) still passes; the
+        # upgrade is a witness that the model's own code ran.
+        result.notes["l3_claim"] = "weak: exit 0 with no output at all (no stdout, no files); nothing shows the model ran"
     # L4 stays None on purpose: reference-trace comparison is out of scope, but
     # the field exists so the record schema does not change when it lands.
     return result

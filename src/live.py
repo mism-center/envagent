@@ -188,8 +188,13 @@ class LiveSession:
     # -- one command ---------------------------------------------------------
     def _exec(self, script: str, timeout_s: int) -> tuple[int | None, str, float]:
         """Run `script` in the container. (exit code or None on timeout, log, seconds)."""
-        self.live["n"] = n = int(self.live["n"]) + 1
         x = self.work_mount / self._sub(f"live{self.live['gen']}")
+        # The next number is past anything already on disk, not just past the
+        # saved state: a driver killed mid-round (the agent's tool timeout)
+        # never saved its `n`, and reusing it renames onto a live `in/N.sh`,
+        # which Azure Files refuses (explore-sbml-2, biomd3).
+        seen = [int(p.stem) for d in ("in", "out") for p in (x / d).glob("*.*") if p.stem.isdigit()]
+        self.live["n"] = n = max([int(self.live["n"])] + seen) + 1
         tmp = x / "in" / f"{n}.tmp"
         tmp.write_text(script)
         tmp.rename(x / "in" / f"{n}.sh")       # atomic: the loop never runs half a script

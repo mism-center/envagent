@@ -83,8 +83,10 @@ Notes on the load-bearing fields:
   (`specs/success_criteria.md`), so this is what `verified` refers to.
 - **`l3_timeout_s`** — the allowance the example run was given.
 - **`l3_claim`** — which L3 was proved on a clean run: wrote to `output_path`, stdout only, or
-  `weak: ...` when the command exited 0 having printed only a usage banner (an argument-less CLI).
-  A `weak` claim is not a benchmark success (`scripts/score.py` reports it as `verified_weak`).
+  `weak: ...` when the command exited 0 having printed only a usage banner (an argument-less CLI),
+  or nothing at all with no output files (an export that defines `main()` and never calls it).
+  A `weak` claim is not a success: `verdict --status verified` is refused on it, and
+  `scripts/score.py` reports older rows as `verified_weak`.
 - **verdict `annotation_corrections[]`** — `{field, was, now, evidence,
   applied_by, outcome}` for every change the builder made to the annotation's
   reading of the repo; `outcome` ∈ `verified | helped | rejected | unverified`

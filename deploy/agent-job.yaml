@@ -72,6 +72,12 @@ spec:
             # verify and live pods the agent creates (src/k8s.py pod_scheduling).
             - name: ENVBUILD_POD_SCHEDULING
               value: '{"tolerations": [{"key": "workload", "operator": "Equal", "value": "apps", "effect": "NoSchedule"}], "nodeSelector": {"kubernetes.azure.com/agentpool": "apppool110"}}'
+            # This pod owns every pod the agent creates (src/k8s.py pod_owner):
+            # when the Job is cleaned up they go too, even after a killed driver.
+            - name: ENVBUILD_OWNER_POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: ENVBUILD_OWNER_POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
             - name: MODEL_ID
               value: "__MODEL_ID__"
             - name: MODEL_REPO

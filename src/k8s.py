@@ -253,6 +253,9 @@ class Client:
         # verify, live), so they follow the agent onto the app pool. A new dict,
         # not an in-place update: the caller's manifest stays what it built.
         manifest = {**manifest, "spec": {**manifest["spec"], **pod_scheduling()}}
+        owner = pod_owner()
+        if owner:
+            manifest["metadata"] = {**(manifest.get("metadata") or {}), "ownerReferences": [owner]}
         return self.api("POST", self._pods(), manifest)
 
     def get_pod(self, name: str) -> dict:
@@ -353,3 +356,21 @@ def pod_scheduling() -> dict:
         raise InfraError("ENVBUILD_POD_SCHEDULING must be a JSON object with only "
                          f"{sorted(_SCHEDULING_KEYS)}; got {raw[:200]}")
     return extra
+
+
+def pod_owner() -> dict | None:
+    """An ownerReference to the agent's own pod (ENVBUILD_OWNER_POD_NAME/_UID,
+    set by the downward API in deploy/agent-job.yaml), or None when unset.
+
+    Every build, verify and live pod is that pod's dependent, so when the Job
+    goes (ttlSecondsAfterFinished) the garbage collector deletes them even if
+    the driver that made them was killed first -- the agent's tool timeout
+    left a Kaniko pod and two live pods behind (fresh-1 myokit, fresh-2
+    biosimspace, explore-sbml-2 biomd3). No `blockOwnerDeletion`: setting it
+    needs delete rights on the owner, and nothing here must wait on it.
+    """
+    name = os.environ.get("ENVBUILD_OWNER_POD_NAME", "").strip()
+    uid = os.environ.get("ENVBUILD_OWNER_POD_UID", "").strip()
+    if not (name and uid):
+        return None
+    return {"apiVersion": "v1", "kind": "Pod", "name": name, "uid": uid}

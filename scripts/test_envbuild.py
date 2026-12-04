@@ -3072,6 +3072,72 @@ def _d_draft_apt_names():
     assert "xppaut" in s.apt_packages and "CopasiSE" not in s.apt_packages, s.apt_packages
     assert "CopasiSE" in driver.draft_spec.dropped_deps, driver.draft_spec.dropped_deps
 
+@check("ladder + verdict: a silent exit 0 with no files is a weak L3, and `verified` is refused on any weak L3 (explore-sbml-2: an Octave export that never called main())")
+def _l3_no_trace():
+    from envspec import EnvSpec
+    def climb_with(log, files=()):
+        class V:
+            def run(self, image_ref, code_ref, cmd, mount, timeout_s, **kw):
+                return ladder.RunResult(True, 0, "", log)
+            def outputs_listing(self): return list(files)
+        sp = EnvSpec(base_image="python:3.12-slim", base_digest="sha256:" + "a" * 64)
+        return ladder.climb(V(), "img", "/models/m/1.0", sp, {"kind": "none", "value": ""}, "octave-cli x.m", 60)
+    silent = climb_with("  \n")
+    assert silent.reached == "L3" and silent.notes["l3_claim"].startswith("weak: exit 0 with no output"), silent.notes
+    assert not climb_with("t=100 C=0.547\n").notes["l3_claim"].startswith("weak")
+    assert not climb_with("", files=["out/trace.csv"]).notes["l3_claim"].startswith("weak")
+    st = {"job_id": "j", "best": {"image_digest": "sha256:x"},
+          "last": {"ok": True, "live": False, "l3_claim": silent.notes["l3_claim"]}}
+    assert "weakly" in driver.verdict_refusal("verified", st)
+    assert driver.verdict_refusal("escalated", st) is None                 # an honest close stays open
+    st["last"]["l3_claim"] = "ran clean; no declared file outputs to verify"
+    assert driver.verdict_refusal("verified", st) is None
+
+@check("live: a driver killed mid-round never reuses a step number already on disk (explore-sbml-2: Azure Files refused the rename)")
+def _live_step_number_from_disk():
+    import tempfile, threading, live as _live
+    class C(FakeClient):
+        def get_pod(self, name): return {"status": {"phase": "Running"}}
+    with tempfile.TemporaryDirectory() as d:
+        st = {"gen": 1, "n": 1, "pod": "p"}
+        s = _live.LiveSession("job-x", C(), st, "wpvc", d, "mpvc", d, d)
+        x = Path(d) / "job-x" / "live1"
+        # state says 1, but 2 and 3 ran under a driver that died before saving: next is 4
+        for f in ("in/1.sh", "out/1.rc", "in/2.sh", "out/2.log", "out/2.rc", "in/3.sh", "out/3.rc"):
+            (x / f).parent.mkdir(parents=True, exist_ok=True); (x / f).write_text("0")
+        def loop():                                  # the container's side: answer what arrives
+            for _ in range(100):
+                if (x / "in" / "4.sh").exists():
+                    (x / "out" / "4.log").write_text("ok"); (x / "out" / "4.rc").write_text("0"); return
+                time.sleep(0.05)
+        t = threading.Thread(target=loop); t.start()
+        got = s._exec("true\n", 5); t.join()
+        assert got[:2] == (0, "ok") and st["n"] == 4, (got, st)
+
+@check("k8s: every created pod is owned by the agent's pod when the downward API names it; unset adds nothing; the caller's manifest is not mutated")
+def _k8s_pod_owner():
+    c = k8s.Client("https://x", "default")
+    c.api = lambda method, path, body=None, **_: body
+    pod = {"kind": "Pod", "metadata": {"name": "envbuild-job-x-a1"}, "spec": {}}
+    saved = {k: os.environ.pop(k, None) for k in ("ENVBUILD_OWNER_POD_NAME", "ENVBUILD_OWNER_POD_UID")}
+    try:
+        assert "ownerReferences" not in c.create_pod(pod)["metadata"]
+        os.environ.update(ENVBUILD_OWNER_POD_NAME="envbuild-20261204-x-abcde", ENVBUILD_OWNER_POD_UID="1234-uid")
+        sent = c.create_pod(pod)["metadata"]
+        assert sent["name"] == "envbuild-job-x-a1" and sent["ownerReferences"] == [
+            {"apiVersion": "v1", "kind": "Pod", "name": "envbuild-20261204-x-abcde", "uid": "1234-uid"}], sent
+        assert "ownerReferences" not in pod["metadata"], "caller's manifest was mutated"
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+    import yaml as _y
+    env = {e["name"]: e for e in _y.safe_load((ROOT / "deploy" / "agent-job.yaml").read_text(encoding="utf-8"))
+           ["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert env["ENVBUILD_OWNER_POD_NAME"]["valueFrom"]["fieldRef"]["fieldPath"] == "metadata.name"
+    assert env["ENVBUILD_OWNER_POD_UID"]["valueFrom"]["fieldRef"]["fieldPath"] == "metadata.uid"
+
 # ---------------------------------------------------------------- report
 if __name__ == "__main__":
     for line in PASSED:
