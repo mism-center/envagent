@@ -83,6 +83,11 @@ class Client:
         self.api_server = api_server.rstrip("/")
         self.namespace = namespace
         self.token = token
+        # Set only on the in-cluster path. A projected ServiceAccount token
+        # expires (1 h by default) and the kubelet rewrites the file; a process
+        # that read it once gets 401 on a long L3 wait (hold-out 6b: viva-munk's
+        # 2400 s run ended as `error`, not TIMEOUT). api() re-reads it per call.
+        self.token_path: Path | None = None
         self.workdir = Path(workdir)
         self._tmp: list[Path] = []
 
@@ -117,9 +122,11 @@ class Client:
                     ns = (_SA_DIR / "namespace").read_text(encoding="utf-8").strip()
                 except OSError:
                     ns = "default"
-            return cls(api_server or _IN_CLUSTER_API, ns,
-                       token=(_SA_DIR / "token").read_text(encoding="utf-8").strip(),
-                       ca_pem=(_SA_DIR / "ca.crt").read_text(encoding="utf-8"), workdir=workdir)
+            c = cls(api_server or _IN_CLUSTER_API, ns,
+                    token=(_SA_DIR / "token").read_text(encoding="utf-8").strip(),
+                    ca_pem=(_SA_DIR / "ca.crt").read_text(encoding="utf-8"), workdir=workdir)
+            c.token_path = _SA_DIR / "token"
+            return c
 
         if kubeconfig:
             return cls._from_kubeconfig(kubeconfig, namespace, workdir)
@@ -186,6 +193,11 @@ class Client:
         the offline suite stub the whole cluster with one assignment."""
         url = f"{self.api_server}{path}"
         headers = {"Accept": "application/json", "User-Agent": "envbuild/0"}
+        if self.token_path:
+            try:
+                self.token = self.token_path.read_text(encoding="utf-8").strip() or self.token
+            except OSError:
+                pass                      # keep the last good token; the call will say 401 if it is dead
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         data = None
@@ -237,6 +249,13 @@ class Client:
         return bool((out.get("status") or {}).get("allowed"))
 
     def create_pod(self, manifest: dict) -> dict:
+        # Cluster placement rides along on every pod this client creates (build,
+        # verify, live), so they follow the agent onto the app pool. A new dict,
+        # not an in-place update: the caller's manifest stays what it built.
+        manifest = {**manifest, "spec": {**manifest["spec"], **pod_scheduling()}}
+        owner = pod_owner()
+        if owner:
+            manifest["metadata"] = {**(manifest.get("metadata") or {}), "ownerReferences": [owner]}
         return self.api("POST", self._pods(), manifest)
 
     def get_pod(self, name: str) -> dict:
@@ -283,6 +302,12 @@ class Client:
                     # empty log is otherwise indistinguishable from "ran fine"
                     # (hold-out 4: c302's L3 row had exit None and no text).
                     note = "" if code == 0 else f"ENVBUILD_EXIT: container exited {code} ({term.get('reason') or 'Error'})"
+                    # A StartError's cause (`exec: "python3": executable file not
+                    # found in $PATH`) exists only in the kubelet's message; without
+                    # it covid-sim spent three attempts on "no output was captured".
+                    msg = " ".join(str(term.get("message") or "").split())[:400]
+                    if note and msg:
+                        note += f": {msg}"
                     return code, note
                 waiting = state.get("waiting") or {}
                 if waiting.get("reason") in _FATAL_WAITING:
@@ -302,3 +327,50 @@ def env_overrides() -> dict:
     driver's config table and this module cannot drift apart."""
     return {"token": os.environ.get("ENVBUILD_K8S_TOKEN") or None,
             "api_server": os.environ.get("ENVBUILD_K8S_API_SERVER") or None}
+
+
+_SCHEDULING_KEYS = {"tolerations", "nodeSelector"}
+
+
+def pod_scheduling() -> dict:
+    """Pod-spec placement fields from ENVBUILD_POD_SCHEDULING (JSON), merged into
+    every pod `Client.create_pod` sends.
+
+    mism-test taints its autoscaled app pool (`workload=apps:NoSchedule`) so only
+    app workloads land there; deploy/agent-job.yaml sets this so the build, verify
+    and live pods carry the same opt-in as the agent. Unset means `{}`: a laptop or
+    any other cluster sees no change.
+
+    Anything but a dict of the two known keys is an InfraError. A typo'd key would
+    otherwise be dropped by the API server and the pod would silently land on the
+    wrong pool -- a deployment fault, never something to record against a model.
+    """
+    raw = os.environ.get("ENVBUILD_POD_SCHEDULING", "").strip()
+    if not raw:
+        return {}
+    try:
+        extra = json.loads(raw)
+    except ValueError as exc:
+        raise InfraError(f"ENVBUILD_POD_SCHEDULING is not valid JSON: {exc}") from exc
+    if not isinstance(extra, dict) or not set(extra) <= _SCHEDULING_KEYS:
+        raise InfraError("ENVBUILD_POD_SCHEDULING must be a JSON object with only "
+                         f"{sorted(_SCHEDULING_KEYS)}; got {raw[:200]}")
+    return extra
+
+
+def pod_owner() -> dict | None:
+    """An ownerReference to the agent's own pod (ENVBUILD_OWNER_POD_NAME/_UID,
+    set by the downward API in deploy/agent-job.yaml), or None when unset.
+
+    Every build, verify and live pod is that pod's dependent, so when the Job
+    goes (ttlSecondsAfterFinished) the garbage collector deletes them even if
+    the driver that made them was killed first -- the agent's tool timeout
+    left a Kaniko pod and two live pods behind (fresh-1 myokit, fresh-2
+    biosimspace, explore-sbml-2 biomd3). No `blockOwnerDeletion`: setting it
+    needs delete rights on the owner, and nothing here must wait on it.
+    """
+    name = os.environ.get("ENVBUILD_OWNER_POD_NAME", "").strip()
+    uid = os.environ.get("ENVBUILD_OWNER_POD_UID", "").strip()
+    if not (name and uid):
+        return None
+    return {"apiVersion": "v1", "kind": "Pod", "name": name, "uid": uid}

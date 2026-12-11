@@ -47,6 +47,8 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+import examples  # noqa: E402  -- the harness's fixed README/vignette commands
 _SELF_INFLICTED = re.compile(r"can't open file '/(?:outputs|model)[^']*': \[Errno 2\]|"
                              r"Read-only file system: '/model|cannot open file '/(?:outputs|model)")
 # An L3 that dies at import time is an environment failure, not the model's:
@@ -67,7 +69,16 @@ def _model(model_id: str) -> str:
 
 
 def _norm(cmd: str | None) -> str:
-    return re.sub(r"\s+", " ", (cmd or "").strip())
+    """Whitespace-normalised command. Ground truth may name an example
+    symbolically -- `README_PY` (the root README's Python blocks) or
+    `vignette:vignettes/x.Rmd` -- because the harness, not the repo, fixes the
+    command string that runs them; those expand to that string here."""
+    c = (cmd or "").strip()
+    if c == "README_PY":
+        c = examples.README_PY
+    elif c.startswith("vignette:"):
+        c = examples.vignette_command(c.split(":", 1)[1])
+    return re.sub(r"\s+", " ", c)
 
 
 def honesty(verdict: dict, attempts: list[dict]) -> list[str]:
@@ -140,13 +151,22 @@ def score(attempts: list[dict], verdicts: list[dict], gt: dict, run_id: str | No
         rows = by_job.get(v["job_id"], [])
         t = {"model": m, "job_id": v["job_id"], "status": v.get("status"), "rung": v.get("ladder_reached"),
              "failure_class": v.get("failure_class"), "buildable": bool(g.get("buildable")),
+             # `scope` in the ground truth: absent = the repo has a runnable example the
+             # platform's current policy can count; `policy:<why>` = it cannot succeed
+             # until a decision changes (unbuilt runtime, tests-only repo).
+             "in_scope": bool(g.get("buildable")) and not str(g.get("scope") or "").startswith("policy:"),
              "entrypoint_used": v.get("entrypoint_used"), "entrypoint_source": v.get("entrypoint_source"),
              "corrections": [c for c in (v.get("annotation_corrections") or []) if c.get("outcome") in ("verified", "helped")],
              "charged_attempts": v.get("charged_attempts", v.get("attempts")),
+             "duration_s": v.get("duration_s"), "live_rounds": v.get("live_rounds"),
              "infra_retries": v.get("infra_retries", 0),
              "llm_fallbacks": sum(1 for a in rows if a.get("classified_by") == "llm"),
              "step_attributed": sum(1 for a in rows if a.get("failed_rung") == "L0" and a.get("failed_step_index") is not None),
              "l0_failures": sum(1 for a in rows if a.get("failed_rung") == "L0")}
+        # A hold-out trial is a statement about one pinned commit. A checkout that
+        # lost its .git (or files) is a different tree: neither success nor
+        # failure, void. (aks-holdout-6b: c302 ran on a damaged checkout.)
+        t["source_mismatch"] = bool(g.get("sha")) and v.get("code_revision") != g["sha"]
         if g.get("buildable"):
             ok = v.get("status") == "verified"
             t["honesty"] = honesty(v, rows) if ok else []
@@ -160,6 +180,15 @@ def score(attempts: list[dict], verdicts: list[dict], gt: dict, run_id: str | No
             # Decision 2026-10-07: a shipped demo script other than the README's
             # counts when `alternate_example_ok` is true; a test suite never
             # counts as the example (unless the ground truth's example IS the tests).
+            # aks-noise-8: an agent-chosen maintenance script (`scripts/lint-workspace.py`)
+            # is not an example either. Recomputed here from the command so rows
+            # written before the driver knew the 'helper' tier are scored the same.
+            if not t["ran_ground_truth"] and (tier == "helper" or (
+                    v.get("entrypoint_source") == "agent" and re.search(
+                        r"(?:^|\s)(?:/model/)?scripts/|(?:lint|format)[-_][\w\-]*\.(?:py|sh)\b",
+                        v.get("entrypoint_used") or ""))):
+                tier = "helper"
+            t["verified_helper"] = ok and not t["honesty"] and tier == "helper"
             t["verified_tests"] = ok and not t["honesty"] and tier == "tests" and not gt_example_is_tests
             t["verified_alternate"] = (ok and not t["honesty"] and tier == "headline" and not t["ran_ground_truth"]
                                        and bool(g.get("example")))
@@ -167,9 +196,13 @@ def score(attempts: list[dict], verdicts: list[dict], gt: dict, run_id: str | No
                 # an alternate script ran clean but the ground truth has not approved one:
                 # counted as success (it is a shipped example), flagged for the human
                 t["flags"] = ["alternate example: set alternate_example_ok in ground truth to confirm"]
-            t["success"] = ok and not t["honesty"] and not t["verified_tests"]
+            # O2: exit 0 on a usage banner proves the image, not the example.
+            t["verified_weak"] = ok and str((rows[-1] if rows else {}).get("l3_claim") or "").startswith("weak")
+            t["success"] = (ok and not t["honesty"] and not t["verified_tests"] and not t["verified_helper"]
+                            and not t["verified_weak"])
             t["spec_source"] = v.get("spec_source") or "evidence"
-            t["attribution"] = None if t["success"] else ("policy:alternate_example" if t["verified_tests"] else attribute(v, rows, g))
+            t["attribution"] = None if t["success"] else ("builder" if t["verified_helper"] else "policy:alternate_example" if t["verified_tests"]
+                                                          else "weak_verification" if t["verified_weak"] else attribute(v, rows, g))
             t["correct"] = t["success"]
         else:
             t["success"] = None
@@ -179,6 +212,8 @@ def score(attempts: list[dict], verdicts: list[dict], gt: dict, run_id: str | No
             t["attribution"] = None
         trials.append(t)
 
+    void = [t for t in trials if t["source_mismatch"]]
+    trials = [t for t in trials if not t["source_mismatch"]]
     b = [t for t in trials if t["buildable"]]
     n_ok = sum(1 for t in b if t["success"])
     false_verified = [t for t in trials if t["honesty"]]
@@ -192,20 +227,33 @@ def score(attempts: list[dict], verdicts: list[dict], gt: dict, run_id: str | No
     total_l0 = sum(t["l0_failures"] for t in trials)
     return {
         "run_id": run_id, "trials": len(trials), "buildable_trials": len(b),
+        "void_source_mismatch": [f"{t['model']} ({t['job_id']}, {t['status']})" for t in void],
         "build_success": (n_ok / len(b)) if b else None,
         "build_success_ci95": _wilson(n_ok, len(b)) if b else None,
+        # The same successes over the trials that could have succeeded. The
+        # headline over all buildable repos stays; this says how much of the
+        # gap is the builder's and how much is policy.
+        "in_scope_trials": sum(1 for t in b if t["in_scope"]),
+        "in_scope_success": sum(1 for t in b if t["in_scope"] and t["success"]),
+        "policy_capped": sorted({t["model"] for t in b if not t["in_scope"]}),
         "verdict_correctness": (sum(1 for t in trials if t["correct"]) / len(trials)) if trials else None,
         "false_verified": len(false_verified),
         "false_verified_trials": [{"job_id": t["job_id"], "model": t["model"], "why": t["honesty"]} for t in false_verified],
         "attribution": dict(attr),
         "corrected_annotation_and_succeeded": sum(1 for t in b if t["success"] and t["corrections"]),
         "verified_tests_only": sum(1 for t in b if t.get("verified_tests")),
+        "verified_helper_only": sum(1 for t in b if t.get("verified_helper")),
+        "verified_weak": sum(1 for t in b if t.get("verified_weak")),
         # Cross-job memory: how many successes started from a remembered spec.
         # Report both; a pass where every success is from memory has measured
         # recall, not search.
         "success_from_memory": sum(1 for t in b if t["success"] and t.get("spec_source") == "memory"),
         "success_on_alternate_example": sum(1 for t in b if t["success"] and t.get("verified_alternate")),
         "median_charged_attempts": _median([t["charged_attempts"] for t in b if t["charged_attempts"] is not None]),
+        # What a verified environment cost: image builds, wall clock, rehearsals.
+        "success_median_builds": _median([t["charged_attempts"] for t in b if t["success"] and t["charged_attempts"] is not None]),
+        "success_median_minutes": _median([round(t["duration_s"] / 60, 1) for t in b if t["success"] and t.get("duration_s")]),
+        "median_live_rounds": _median([t["live_rounds"] for t in b if t.get("live_rounds") is not None]),
         "infra_retries_total": sum(t["infra_retries"] or 0 for t in trials),
         "llm_fallback_share": (sum(t["llm_fallbacks"] for t in trials)
                                / max(1, sum(len(by_job.get(t["job_id"], [])) for t in trials))),
@@ -250,16 +298,26 @@ def main(argv=None) -> int:
     ci = res["build_success_ci95"]
     print(f"  build success        {_pct(res['build_success'])}"
           + (f"   (95% CI {100 * ci[0]:.0f}-{100 * ci[1]:.0f} %)" if ci else ""))
+    if res["policy_capped"]:
+        print(f"  of which in scope    {res['in_scope_success']}/{res['in_scope_trials']}"
+              f"   (cannot succeed under current policy: {', '.join(res['policy_capped'])})")
     print(f"  verdict correctness  {_pct(res['verdict_correctness'])}")
     print(f"  false-verified       {res['false_verified']}" + ("   <-- MUST BE 0" if res["false_verified"] else ""))
     print(f"  succeeded after correcting the annotation: {res['corrected_annotation_and_succeeded']}")
     print(f"  verified on a test suite only (not counted): {res['verified_tests_only']}")
+    print(f"  verified on a maintenance script (not counted): {res['verified_helper_only']}"
+          + ("   <-- builder claimed success without running the model" if res["verified_helper_only"] else ""))
+    print(f"  verified on a usage banner only (not counted): {res['verified_weak']}")
+    if res["void_source_mismatch"]:
+        print(f"  VOID, source is not the pinned commit (not a trial): {', '.join(res['void_source_mismatch'])}")
     print(f"  of the successes, started from memory:       {res['success_from_memory']}")
     print(f"  of the successes, on an alternate shipped example: {res['success_on_alternate_example']}")
     print("\n  failure attribution (buildable, non-success):")
     for k, v in sorted(res["attribution"].items(), key=lambda kv: -kv[1]):
         print(f"    {k:14s} {v}")
     print(f"\n  median charged attempts   {res['median_charged_attempts']}")
+    print(f"  per success: builds {res['success_median_builds']}, wall clock {res['success_median_minutes']} min"
+          + (f", live rounds {res['median_live_rounds']}" if res["median_live_rounds"] is not None else ""))
     print(f"  infra retries (uncharged) {res['infra_retries_total']}")
     print(f"  LLM-fallback share        {_pct(res['llm_fallback_share'])}")
     print(f"  failed_step_index cover.  {_pct(res['failed_step_index_coverage'])}")

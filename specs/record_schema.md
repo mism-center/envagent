@@ -82,6 +82,11 @@ Notes on the load-bearing fields:
   or `none`. Success is defined against the repo's example
   (`specs/success_criteria.md`), so this is what `verified` refers to.
 - **`l3_timeout_s`** — the allowance the example run was given.
+- **`l3_claim`** — which L3 was proved on a clean run: wrote to `output_path`, stdout only, or
+  `weak: ...` when the command exited 0 having printed only a usage banner (an argument-less CLI),
+  or nothing at all with no output files (an export that defines `main()` and never calls it).
+  A `weak` claim is not a success: `verdict --status verified` is refused on it, and
+  `scripts/score.py` reports older rows as `verified_weak`.
 - **verdict `annotation_corrections[]`** — `{field, was, now, evidence,
   applied_by, outcome}` for every change the builder made to the annotation's
   reading of the repo; `outcome` ∈ `verified | helped | rejected | unverified`
@@ -134,11 +139,17 @@ Notes on the load-bearing fields:
   "charged_attempts": 2,
   "search_seconds": 412.5,
   "l3_seconds": 829.3,
+  "live_rounds": 6,
   "run": {"run_id": "…", "…": "…"}
 }
 ```
 
 `status` ∈ `verified | failed | escalated | budget_exhausted | error`.
+
+`live_rounds` counts `attempt --live` rehearsals in the job's scratch
+container. They are not attempts: no image, not charged, never a verdict, and
+their rows go to `jobs/<job>/live.jsonl`, not `attempts.jsonl`. Absent on rows
+written before rev 5.
 
 **The approval unit is the triple `(image_digest, lockfile_sha256,
 code_revision)`.** The digest names the bytes; the lockfile says what they

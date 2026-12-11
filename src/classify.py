@@ -60,6 +60,12 @@ def requires_python_pick(spec: str) -> str | None:
     """`>=3.9, <3.12` -> the newest interpreter in our ladder that satisfies it
     (3.11). Newest, because a newer patch line has the longer support window;
     None when nothing in the ladder fits."""
+    ok = py_satisfying(spec)
+    return ok[-1] if ok else None
+
+
+def py_satisfying(spec: str) -> list[str]:
+    """Every interpreter in our ladder a `requires-python` string admits, oldest first."""
     def key(v):
         a, b = v.split(".")[:2]
         return int(a), int(b)
@@ -72,7 +78,7 @@ def requires_python_pick(spec: str) -> str | None:
         ok = [x for x in ok if {"<": key(x) < v, "<=": key(x) <= v, ">": key(x) > v,
                                 ">=": key(x) >= v, "==": key(x)[:2] == v, "!=": key(x) != v,
                                 "~=": key(x) >= v}[op]]
-    return ok[-1] if ok else None
+    return ok
 
 
 # Wheels that need a whole family of system libraries at once. One soname
@@ -287,6 +293,26 @@ def _rules():
         return Classification("MISSING_DEPENDENCY", action="ADD_PKG",
                               arg=MODULE_PYPI.get(mod, mod), evidence=m.group(0))
 
+    def cannot_import_name(m, ctx):
+        top = m.group(1).split(".")[0]
+        own = top in ctx.get("local_modules", ()) or top in ctx.get("source_tops", ())
+        if ctx.get("rung") in ("L2", "L3") and own:
+            # The repo's OWN package lacks the name. Pinning it to an index
+            # release (what this rule used to propose: pass 7, viva-mgen,
+            # `PIN_PKG viva_mgen==0.1.0`) installs someone else's copy of the
+            # model -- in mounted mode nothing reinstalls the repo's code over
+            # it, and the run verifies the wrong code.
+            if ctx.get("install_mode", "mounted") == "mounted" and "site-packages" in (m.group(2) or ""):
+                return Classification("IMPORT_PATH_ERROR", action="FIX_MOUNT_CONTRACT", arg=None,
+                                      evidence=f"{m.group(0)}: an installed copy of the repo's own {top} "
+                                               f"shadows the mounted source")
+            return Classification("RUNTIME_ERROR",
+                                  evidence=f"{m.group(0)}: {top} is the repo's own package and has no such name "
+                                           f"at this revision -- the example and the code disagree. Do not pin "
+                                           f"{top}; pick another documented example or close with this reason")
+        return Classification("ABI_MISMATCH", action="PIN_PKG", arg=MODULE_PYPI.get(top, top),
+                              evidence=m.group(0))
+
     def legacy_sdist(m, ctx):
         mod = m.group(1) or m.group(2)
         cur = ctx.get("python_version") or ""
@@ -456,6 +482,13 @@ def _rules():
                     r"ImagePullBackOff|ErrImagePull|"
                     r"UNAUTHORIZED: authentication required|unauthorized: incorrect username"),
          simple("INFRA_UNAVAILABLE")),
+        # Kaniko printing its own usage text means the HARNESS invoked it wrongly
+        # (a bad flag, an unwritable path). No spec change can repair that and
+        # no model should be charged for it: the first aks-holdout-6 launch
+        # closed 20 models as UNKNOWN on a `--kaniko-dir` defect.
+        ("infra_builder_usage",
+         re.compile(r"^Usage:\s*\n\s+executor \[flags\]", re.M),
+         simple("INFRA_UNAVAILABLE")),
         ("infra_scheduling",
          re.compile(r"FailedScheduling|Unschedulable|Insufficient (?:cpu|memory)|"
                     r"The node was low on resource|Evicted|"
@@ -520,9 +553,36 @@ def _rules():
          simple("DEP_RESOLUTION_CONFLICT", "UNPIN_PKG")),
         ("no_matching_dist", re.compile(r"No matching distribution found for (\S+)"),
          no_matching_dist),
+        # rustc's wording for the same fact: "error: linker `cc` not found"
+        # (maturin builds of viva-cpm and viva-biofilm, aks-rerun-7). CMake's:
+        # "CMAKE_CXX_COMPILER not set" / "No CMAKE_C_COMPILER could be found"
+        # (pymem3dg under scikit-build-core, viva-membrane-actin, aks-noise-8 x3:
+        # it fell to `compile_failed` and the model had to find the compiler).
         ("no_compiler", re.compile(r"(?:unable to execute '(?:gcc|cc|g\+\+)'|"
-                                   r"(?:gcc|cc|g\+\+): (?:command )?not found)"),
+                                   r"(?:gcc|cc|g\+\+): (?:command )?not found|"
+                                   r"linker `(?:cc|gcc)` not found|"
+                                   r"CMAKE_C(?:XX)?_COMPILER (?:not set|could be found)|"
+                                   r"No CMAKE_C(?:XX)?_COMPILER could be found)"),
          simple("COMPILE_ERROR", "ADD_APT_PKG", "build-essential")),
+        # A build hook that shells out to npm (vivarium-workbench's loom bundle:
+        # viva-simbio and viva-membrane-actin, aks-rerun-7 -- both got past L0 on
+        # exactly this repair, after the model spent 1-3 attempts finding it).
+        # Decision 2026-11-13: Node is an ordinary system package at every rung
+        # (a model that drives Node at run time gets it too: viva-artistoo).
+        # What it must not do is fetch at run time -- see `npm_install_dir`.
+        ("npm_install_dir",
+         re.compile(r"run `npm install` in (/[\w./\-]+)"),
+         lambda m, _c: Classification("MISSING_DEPENDENCY", action="NPM_INSTALL_DIR", arg=m.group(1).rstrip("."),
+                                      evidence=m.group(0))),
+        ("no_npm", re.compile(r"npm`? (?:was )?not found on PATH|npm: (?:command )?not found|"
+                              r"`?node`? (?:was )?not found on PATH|node: (?:command )?not found"),
+         simple("MISSING_SYSTEM_LIB", "ADD_APT_PKG", "nodejs npm")),
+        # Decision 2026-11-13: headless Chrome is an ordinary system package.
+        # plotly's static export (Kaleido >= 1) drives a browser; Debian's is
+        # `chromium` (viva-biofilm, at L3 in two runs). If Kaleido still cannot
+        # find it, SET_ENV_VAR BROWSER_PATH=/usr/bin/chromium.
+        ("kaleido_chrome", re.compile(r"Kaleido requires Google Chrome|plotly_get_chrome"),
+         simple("MISSING_SYSTEM_LIB", "ADD_APT_PKG", "chromium")),
         ("no_cmake", re.compile(r"cmake: (?:command )?not found|CMake must be installed"),
          simple("COMPILE_ERROR", "ADD_APT_PKG", "cmake")),
         ("compile_failed", re.compile(r"error: command '.*(?:gcc|g\+\+|cc1plus|clang)'.* failed|"
@@ -558,10 +618,8 @@ def _rules():
                                      evidence=m.group(0)) if c.get("install_mode", "mounted") == "mounted"
          else Classification("RUNTIME_ERROR", evidence=m.group(0))),
         ("cannot_import_name",
-         re.compile(r"ImportError: cannot import name '\w+' from '([\w.]+)'"),
-         lambda m, _c: Classification("ABI_MISMATCH", action="PIN_PKG",
-                                      arg=MODULE_PYPI.get(m.group(1).split(".")[0], m.group(1).split(".")[0]),
-                                      evidence=m.group(0))),
+         re.compile(r"ImportError: cannot import name '\w+' from '([\w.]+)'(?: \(([^)]*)\))?"),
+         cannot_import_name),
         ("dist_not_installed",
          re.compile(r"PackageNotFoundError: distribution '([\w.\-]+)' is not installed"),
          lambda m, _c: Classification("MISSING_DEPENDENCY", action="ADD_PKG", arg=m.group(1),
@@ -650,6 +708,8 @@ def classify(stderr: str, rung: str = "L0", local_modules=(), exit_code: int | N
                             "python_version": python_version,
                             "source_tops": set(source_tops or ()),
                             "workdir_moved": bool(mount) and mount.get("workdir") != mount.get("code_path")})
+            if c is None:          # the rule declined (rung-gated); let later rules look
+                continue
             c.rule = name
             # A class that normally dead-letters may still carry one typed
             # action from its handler (TIMEOUT at L3 -> SET_L3_TIMEOUT). The

@@ -8,7 +8,7 @@ attempt record.
 | Action | `--arg` format | Effect on the EnvSpec |
 |---|---|---|
 | `ADD_APT_PKG` | `libxml2-dev`, or a family `libgl1 libglib2.0-0 libxcb1` | append to `apt_packages` (one entry per package; still one action) |
-| `ADD_PKG` | `scipy`, `scipy>=1.10`, or a family of bare names `BH Rcpp RcppEigen` | append to `pkg_specs` (one entry per name; still one action) |
+| `ADD_PKG` | `scipy`, `scipy>=1.10`, or a family of bare names `BH Rcpp RcppEigen` | append to `pkg_specs` (one entry per name; still one action). A bare name the repo declares from git is rendered as that git reference (`name @ git+url@sha`), never fetched from the index |
 | `REMOVE_PKG` | `libsbml` | drop the matching entry from `pkg_specs` (for `UNKNOWN_DISTRIBUTION`; say why) |
 | `PIN_PKG` (refused for R specs: `install.packages()` takes names only) | `numpy==1.26.4` (constraint required) | replace the existing entry for that distribution |
 | `UNPIN_PKG` | `numpy` | strip the constraint, keep the name |
@@ -18,9 +18,10 @@ attempt record.
 | `SWITCH_INSTALL_MODE` | `installed` | `install_mode` |
 | `SET_ENV_VAR` | `PYTHONPATH=/model/src` | `env_vars[k] = v` |
 | `ADD_PRE_INSTALL_CMD` | a shell line | append to `pre_install` |
+| `NPM_INSTALL_DIR` | `/usr/local/lib/python3.12/site-packages/pkg/node_bridge` | `npm install` in that directory after the package step, at build time (adds `nodejs npm git`); for a package that would otherwise fetch its npm dependencies at run time |
 | `FIX_MOUNT_CONTRACT` | `extra_path=/model/src`, `workdir=/model/sim`, `output_path=/model/out`, `writable_copy=true` | `mount.<field>`; `extra_path` appends, everything else replaces |
 | `SET_L3_TIMEOUT` | `1200` | `l3_timeout_s` (run-time field; the image is unchanged). Only for the example killed at the **L3** deadline; the driver caps at `l3_timeout_max_s`; a passing run then proposes `expected_runtime_s` to the annotation |
-| `SET_ENTRYPOINT` | `python examples/run.py --steps 10` | the job's L2/L3 command (and `entrypoint`); must be grounded in `evidence.examples` or an existing script; max two per job; recorded as an annotation correction |
+| `SET_ENTRYPOINT` | `python examples/run.py --steps 10` | the job's L2/L3 command (and `entrypoint`); must be grounded in `evidence.examples`, an annotated entry point (batch flags and `<BLANK>` values may differ), or an existing script, and must run the model: a maintenance script (`scripts/…`, lint/setup/deploy names) is refused unless the root README presents it; max two per job; recorded as an annotation correction |
 | `ESCALATE` | — | no spec change; close the job |
 
 ## Rules the driver enforces for you

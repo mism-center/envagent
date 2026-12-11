@@ -3,12 +3,33 @@
 Read this first in a new session. It is the list of what is pending, what is open, and how a pass is run — so the
 work continues from the records rather than from memory. `STATE.md` is the narrative; this is the checklist.
 
+> **Update 12 Nov 2026.** `aks-holdout-6b` is done on `rev4.16`: **4/19, 0 false-verified**
+> (`pass_aks-holdout-6b_report.md`). Tree is **rev 4.17** (200 checks; token re-read, StartError message, H30 repo
+> binding, scorer void rule) — **not in an image**; next tag `rev4.17`. Resume list, in order:
+> 1. Benchmark sources are on the **`envbuild-bench-models`** claim now (not `irods-pvc`): launch Jobs with
+>    `__MODELS_PVC__=envbuild-bench-models`; reload with `scripts/load_bench_models.sh`. Open: gate reads
+>    `/_integrity/*.sha256`; back up viva-yalla (no upstream); memory must refuse a verdict with unknown revision.
+> 2. Build transitive git sources (a git dependency's own `[tool.uv.sources]`): viva-cpm, viva-artistoo, viva-yalla,
+>    viva-amici all stop there. Single-repo reruns, then `aks-holdout-7`.
+> 3. Open decision: do README code blocks / R vignettes count as the repo's example (starsim, epidemics, epimodel)?
+>
+> **Update 12 Nov, later.** rev4.17 image built (`sha256:dbf7b838…`), M7 in it. `aks-rerun-7` (seven repos): viva-cpm
+> verified, the rest each reached a new obstacle (`rerun_aks-rerun-7_report.md`). Tree is past the image (203 checks:
+> `no_npm`, rustc linker, `ADD_PKG` from a declared git source) — next tag **`rev4.18`**, then `aks-holdout-7`,
+> pre-registered **5–6/19**. Decide first whether to archive the hold-out memory entries (search vs recall).
+>
+> **Update 13 Nov.** Tree is **rev 4.18** (206 checks): draft honours `requires-python`, adds a compiler for native
+> builds, writable copy by default; refused non-existent pins; `error_lines`; scorer reports in-scope (4/10 on 6b).
+> Open policy decisions (worth more than any mechanism): README snippets / vignettes as examples; Chrome and
+> build-time Node as ordinary apt packages. Next: noise measurement (in-scope repos x3), then `aks-holdout-7`.
+> The AKS kubeconfig is passed with `KUBECONFIG=`; never copy or print it. Steps 1–4 below are historical.
+
 ## 1. Immediate next steps, in order
 
 1. **Commit the tree** (rev 4.14; this handoff is part of it). Suggested message in `docs/COMMIT_MESSAGE.txt`.
 2. **Build `rev4.15`** from the tree (`harness/Dockerfile`, pi pinned via `ARG PI_VERSION=1.0.4`), push, note the digest.
    Rule: **one tag = one tree**; never retag a tree that already has a tag.
-3. **Pre-launch gate** (never skip): suite passes; in-cluster probe pod hashes 14 files under `/opt/skills/envbuild`
+3. **Pre-launch gate** (never skip): suite passes; **source integrity: each hold-out checkout's `git rev-parse HEAD` equals the manifest sha and its file count matches a fresh clone** (pass 6b ran c302 on a tree missing its package); **canary: one full Job on `bench:mbmm` (run id `gate-<tag>`) reaches `verified`** (the 11 Nov launch skipped a real build and lost a pass to `--kaniko-dir`); in-cluster probe pod hashes 14 files under `/opt/skills/envbuild`
    + `harness/entrypoint.sh` against the tree; `pi --version`; with dummy `AZURE_OPENAI_API_KEY`/`AZURE_OPENAI_BASE_URL`,
    `pi --list-models` lists `azure gpt-5.6-luna`; server-side dry run of one Job manifest.
 4. **Run `aks-holdout-6`**: the same 20 repos (`bench/holdout_manifest.yaml`, pinned shas), `viva-tumor-tcell` first,
@@ -48,7 +69,11 @@ work continues from the records rather than from memory. `STATE.md` is the narra
   **never** counts as the example — reported as `verified_tests`.
 - **Rules**: deterministic code extracts facts and enforces constraints; the model judges intent; the corpus decides
   which patterns become rules. Do not add a rule from one observation (the `tesbml` pin was added from one and disproved).
-- **Not built, by decision**: Node runtime, headless Chrome, run-time egress, conda-style R names — honest escalations.
+- **Decisions 13 Nov 2026 (user)**: (1) README code blocks and R vignettes **are** the repo's example — run verbatim
+  (`examples.README_PY`, `knitr::purl` + `source`); a test suite still never counts. (2) Headless Chrome is an ordinary
+  apt package (`chromium`). (3) Node/npm are ordinary apt packages at any rung; npm dependencies are installed at
+  build time (`NPM_INSTALL_DIR`), never fetched at run time.
+- **Not built, by decision**: run-time egress, conda-style R names — honest escalations.
 
 ## 4. Conventions that bit us
 

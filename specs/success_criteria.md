@@ -36,7 +36,9 @@ The command L3 runs is chosen in this order and its origin is recorded on
 every row as `entrypoint_source`:
 
 1. the annotation's first entry that is a real command with an existing script
-   and no placeholders — `annotation` (human-reviewed, so it wins when usable);
+   and no placeholders — `annotation` (human-reviewed, so it wins when usable).
+   A `<BLANK>` whose `arguments` entry has a default is filled from it first;
+   `-c`/`-e` inline code is not read for placeholders;
 2. else the repo's first smoke example — `repo_example`, recorded as a
    correction of the annotation;
 3. else nothing — `none`; the job ends `ENTRYPOINT_UNKNOWN → submitter` with
@@ -50,9 +52,12 @@ recorded correction.
 `SET_ENTRYPOINT <command>` is a typed action like any other (one per attempt,
 `--why`, forbidden triples), with two extra rules the driver enforces:
 
-- **Grounded or refused.** The argument must be an item of `evidence.examples`
-  or name a script that exists in the repo, with no placeholders
-  (`examples.grounded`). The agent cannot invent an entry point.
+- **Grounded or refused.** The argument must be an item of `evidence.examples`,
+  one of the annotation's own entry points (the same program with every
+  annotated token, so batch flags such as `xppaut -silent` and other values
+  for its `<BLANK>`s are allowed), or name a script that exists in the repo,
+  with no placeholders (`examples.grounded`). The agent cannot invent an entry
+  point: `cat model.ode` names an existing file but is not an annotated run.
 - **At most two per job.** After that the honest verdict is `failed`
   (`ENTRYPOINT_UNKNOWN`), and the submitter gets the findings and both tried
   entries — which is a far more useful "back to submitter" than a bare class.
@@ -168,6 +173,15 @@ runs clean counts as verified (`alternate_example_ok` in the ground truth
 confirms it per model; the scorer flags unconfirmed ones). A *test suite*
 never counts as the example.
 
+## README code blocks and vignettes are the example (decision 2026-11-13)
+
+When a repo documents no script, what its README shows in python code blocks,
+or what an R package's vignettes run, is the example. `init` offers each as a
+fixed command that executes the text exactly as shipped from the mounted repo
+(`examples.README_PY`; `knitr::purl` + `source` for `vignettes/*.Rmd`). They
+are `headline` entries. A documented script still outranks them, and they
+outrank the test suite.
+
 ## A test suite is not the example
 
 A verification whose entry is a test suite the agent fell back to (`pytest`,
@@ -175,6 +189,16 @@ A verification whose entry is a test suite the agent fell back to (`pytest`,
 repo's example. The verdict records `entrypoint_tier`; the scorer reports
 these as `verified_tests`, outside build success, unless the ground truth's
 `example` is the tests or `alternate_example_ok: true` is set by a human.
+
+## A maintenance script is not the example either
+
+`python scripts/lint-workspace.py` exits 0 and runs no model. `SET_ENTRYPOINT`
+to a script under `scripts/`, or one named for maintenance (lint, setup,
+deploy, …), is refused unless the root README presents that exact command
+(`examples.helper_reason`). If the documented example cannot be made to run,
+the honest close is `escalated` or `failed` with what blocks it. The verdict
+tier `helper` exists for rows that got through; the scorer never counts it
+(aks-noise-8: two such `verified` verdicts).
 
 ## A command with no script is still an entry point
 

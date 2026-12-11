@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pyyaml"]
+# dependencies = ["pyyaml", "pip", "setuptools"]  # pip/setuptools: the H11 L1-probe check imports them; a uv env has neither
 # ///
 """Offline regression suite: renderer, every typed action, classifier rules,
 normaliser goldens, evidence scan, record guards.
@@ -32,6 +32,9 @@ sys.path.insert(0, str(ROOT / "src"))
 import baseselect                                     # noqa: E402
 import classify                                       # noqa: E402
 import driver                                         # noqa: E402
+driver._pypi_json = lambda _name: None                # the suite is offline: the index has no opinion
+import resolve                                        # noqa: E402
+resolve._uv = lambda _reqs, _py: (-1, "offline")     # ...and neither has the resolver
 import evidence                                       # noqa: E402
 import ladder                                         # noqa: E402
 import normalize                                      # noqa: E402
@@ -368,6 +371,7 @@ def _a_coverage():
             "CHANGE_BASE_IMAGE": "ubuntu:24.04", "SWITCH_INSTALLER": "renv", "REMOVE_PKG": "numpy",
             "SWITCH_INSTALL_MODE": "installed", "SET_ENV_VAR": "A=b",
             "ADD_PRE_INSTALL_CMD": "echo x", "FIX_MOUNT_CONTRACT": "workdir=/w",
+            "NPM_INSTALL_DIR": "/usr/local/lib/python3.12/site-packages/pkg/node_bridge",
             "SET_ENTRYPOINT": "python run.py --steps 10", "SET_L3_TIMEOUT": "1200", "ESCALATE": ""}
     assert set(args) == set(patch.ACTIONS)
     import dataclasses as _dc
@@ -744,6 +748,22 @@ def _i_auth_order():
         c = k8s.Client.resolve()
         assert c.token == "sa-token" and c.namespace == "from-sa"
         assert c.api_server == "https://kubernetes.default.svc"
+
+        # The kubelet rotates the projected token; a long wait must send the
+        # new one, not the one read at start (hold-out 6b: viva-munk, 401).
+        (sa / "token").write_text("rotated")
+        seen = {}
+        def fake_open(req, **kw):
+            seen["auth"] = req.get_header("Authorization")
+            raise OSError("stop here")
+        saved_open, k8s.urllib.request.urlopen = k8s.urllib.request.urlopen, fake_open
+        try:
+            c.api("GET", "/version")
+        except Exception:
+            pass
+        finally:
+            k8s.urllib.request.urlopen = saved_open
+        assert seen.get("auth") == "Bearer rotated", seen
     finally:
         k8s._SA_DIR = saved
         shutil.rmtree(tmp, ignore_errors=True)
@@ -802,6 +822,39 @@ def _k8s_object_name():
         assert len(name) <= 63, (len(name), name)
     # Still unique per call -- two attempts must not collide on one pod name.
     assert k8s.object_name("envbuild", "j", "a1") != k8s.object_name("envbuild", "j", "a1")
+
+
+@check("k8s: ENVBUILD_POD_SCHEDULING reaches every created pod; unset changes nothing; a typo fails loudly")
+def _k8s_pod_scheduling():
+    import os   # local: resolve-explore adds a module-level one; keep the merge clean
+    # A real Client with api() stubbed: create_pod is where the merge happens, so
+    # the FakeClient the builder/verifier checks use would test nothing here.
+    c = k8s.Client("https://x", "default")
+    c.api = lambda method, path, body=None, **_: body
+    pod = {"kind": "Pod", "spec": {"restartPolicy": "Never"}}
+    tol = [{"key": "workload", "operator": "Equal", "value": "apps", "effect": "NoSchedule"}]
+    sel = {"kubernetes.azure.com/agentpool": "apppool110"}
+    saved = os.environ.pop("ENVBUILD_POD_SCHEDULING", None)
+    try:
+        # Unset: the manifest goes out exactly as built (laptops, other clusters).
+        assert c.create_pod(pod)["spec"] == {"restartPolicy": "Never"}
+        os.environ["ENVBUILD_POD_SCHEDULING"] = json.dumps({"tolerations": tol, "nodeSelector": sel})
+        sent = c.create_pod(pod)["spec"]
+        assert sent == {"restartPolicy": "Never", "tolerations": tol, "nodeSelector": sel}, sent
+        assert pod["spec"] == {"restartPolicy": "Never"}, "caller's manifest was mutated"
+        # A typo'd key would be dropped by the API server and the pod would land
+        # on the wrong pool without a word. It must stop the run instead.
+        for bad in ('{"nodeselector": {}}', "not json", "[]"):
+            os.environ["ENVBUILD_POD_SCHEDULING"] = bad
+            try:
+                c.create_pod(pod)
+                raise AssertionError(f"{bad!r} did not raise")
+            except InfraError:
+                pass
+    finally:
+        os.environ.pop("ENVBUILD_POD_SCHEDULING", None)
+        if saved is not None:
+            os.environ["ENVBUILD_POD_SCHEDULING"] = saved
 
 
 @check("builder: pod name is a valid, unique k8s object name")
@@ -1553,7 +1606,11 @@ def _d_choose_entry():
     assert (cmd, src, corr) == ("Rscript inst/examples/01.R", "annotation", None)
     ann = {"entry_points": [{"command": "R"}]}
     cmd, src, corr = driver.choose_entry(ann, ev, findings)
-    assert (cmd, src) == ("pytest", "repo_example") and corr["was"] == "R" and corr["outcome"] == "pending", corr
+    # Decision 2026-10-07: a test suite never counts as the example, so a README
+    # script tiered `full` (the only documented run) is chosen before `pytest`.
+    assert (cmd, src) == ("python scripts/reproduce.py", "repo_example") and corr["was"] == "R" and corr["outcome"] == "pending", corr
+    ev["examples"].pop(0)                              # nothing documented but the tests
+    assert driver.choose_entry(ann, ev, findings)[0] == "pytest"
     cmd, src, corr = driver.choose_entry({}, {"examples": []}, [])
     assert (cmd, src, corr) == ("", "none", None)
 
@@ -2221,6 +2278,74 @@ def _l_l1_canonical():
     assert r.returncode == 1 and "no-such-dist-xyz" in r.stderr and "yaml" not in r.stderr.split("no-such-dist-xyz")[0], r.stderr
 
 
+@check("ladder O2: exit 0 on a usage banner with no outputs is recorded as a weak L3 claim; a print-only example is not")
+def _l_usage_only():
+    def climb_with(log):
+        class V:
+            def run(self, image_ref, code_ref, cmd, mount, timeout_s, **kw):
+                return ladder.RunResult(True, 0, "", log)        # merged log arrives as stderr
+            def outputs_listing(self): return []
+        return ladder.climb(V(), "img", "/models/m/1.0", spec(), {"kind": "none", "value": ""}, "pytest -q", 60)
+    weak = climb_with("usage: covasim [-h] {run,version} ...\n\noptions:\n  -h, --help\n")
+    assert weak.reached == "L3" and weak.notes["l3_claim"].startswith("weak"), weak.notes
+    real = climb_with("Running 2020-03-01 ( 0/60) (0.00 s)\nusage: of beds 12\n")
+    assert not real.notes["l3_claim"].startswith("weak"), real.notes
+
+
+@check("deploy: the agent Job pod declares resources (O5)")
+def _agent_job_resources():
+    import yaml as _y
+    doc = _y.safe_load((ROOT / "deploy" / "agent-job.yaml").read_text(encoding="utf-8"))
+    r = doc["spec"]["template"]["spec"]["containers"][0]["resources"]
+    assert r["requests"]["memory"] == "1Gi" and r["limits"]["memory"] == "4Gi", r
+
+
+@check("examples H28: a CI packaging step (`python3 -m build`) is not an example; a CI test run or a step running the repo's own script is (starsim)")
+def _ex_ci_repo_code_only():
+    root = _repo({"pkg/__init__.py": "", "pkg/demo.py": "", "scripts/run_sim.py": "", "tests/test_a.py": ""})
+    ci = [{"file": ".github/workflows/x.yml", "runs": ["python3 -m build\npython -m twine check dist/*\n"
+           "python scripts/run_sim.py\npython -m pkg.demo\npython3 -m pytest tests\npython tools/gone.py\n"]}]
+    cmds = [e["command"] for e in examples.discover(root, _files(root), ci=ci)]
+    assert "python scripts/run_sim.py" in cmds and "python -m pkg.demo" in cmds and "python3 -m pytest tests" in cmds, cmds
+    assert not any("build" in c or "twine" in c or "gone" in c for c in cmds), cmds
+    assert driver.is_test_runner("python3 -m pytest tests")
+
+
+@check("driver H28: a CI-sourced script never outranks the test suite as the chosen entry; a README script still does")
+def _d_ci_not_headline():
+    ex = [{"command": "pytest", "source": "tests", "tier": "smoke", "placeholders": False},
+          {"command": "python scripts/run_sim.py", "source": "ci:.github/workflows/x.yml", "tier": "smoke", "placeholders": False}]
+    assert driver.choose_entry({}, {"examples": ex}, [])[0] == "pytest"
+    ex.append({"command": "python demo.py", "source": "README.md", "tier": "smoke", "placeholders": False})
+    assert driver.choose_entry({}, {"examples": ex}, [])[0] == "python demo.py"
+
+
+@check("baseselect H28: one stray .jl in a Python repo is not a Julia model; Project.toml still decides")
+def _b_stray_julia():
+    import baseselect as _bs
+    assert _bs.select({"languages": {"python": 111, "julia": 1}, "python": {}}).pkg_manager == "pip"
+    assert _bs.select({"languages": {"python": 3, "julia": 1}, "julia": {"deps": ["Catalyst"]}}).pkg_manager == "pkg"
+
+
+@check("examples H29: indented README commands are read beside fenced ones; venv creation is not an example; prose is not a command (viva-mgen, viva-cpm)")
+def _ex_readme_indented():
+    root = _repo({"README.md": "## Install\n\n```bash\npython -m venv .venv && source .venv/bin/activate\npytest\n```\n\n"
+                  "make sure you have numpy.\n\nRun a study:\n\n    python studies/run.py\n", "studies/run.py": ""})
+    cmds = [e["command"] for e in examples.discover(root, _files(root))]
+    assert cmds == ["pytest", "python studies/run.py"], cmds
+
+
+@check("examples H29: simple-named examples rank first in a layout dir; scripts/, nested READMEs and CI are listed but not auto-chosen over tests (covasim, viva-mgen)")
+def _ex_auto_choosable():
+    root = _repo({"examples/t05_change_beta_sinusoid.py": "", "examples/simple.py": "", "examples/simple.R": "", "scripts/regen_parca.py": "",
+                  "data/README.md": "```\npython data/scrape.py\n```\n", "data/scrape.py": "", "tests/test_a.py": ""})
+    ex = examples.discover(root, _files(root))
+    assert driver.choose_entry({}, {"examples": ex}, [])[0] == "python examples/simple.py", ex
+    only = [e for e in ex if not e["source"].startswith("examples")]
+    assert {e["source"] for e in only} >= {"scripts", "data/README.md", "tests"}, only
+    assert driver.choose_entry({}, {"examples": only}, [])[0] == "pytest", only
+
+
 # ---------------------------------------------------------------- hold-out 3: H16 and H12b
 
 @check("ladder H16: a command with no script token is not a missing entry point -- L2 is recorded as not probeable and L3 runs (c302 `pytest`, epidemics `Rscript -e`)")
@@ -2286,6 +2411,14 @@ def _k_exit_evidence():
             return {"status": {"phase": "Failed", "containerStatuses": [{"name": "main", "state": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}}]}}
     code, note = k8s.Client.wait_terminated(C(), "p", "main", deadline=time.monotonic() + 5)
     assert code == 137 and "OOMKilled" in note and "ENVBUILD_EXIT" in note, (code, note)
+    # The kubelet's message is the only place a StartError names its cause.
+    class S:
+        def get_pod(self, name):
+            return {"status": {"containerStatuses": [{"name": "main", "state": {"terminated": {
+                "exitCode": 128, "reason": "StartError",
+                "message": 'failed to create containerd task: exec: "python3": executable file not found in $PATH'}}}]}}
+    code, note = k8s.Client.wait_terminated(S(), "p", "main", deadline=time.monotonic() + 5)
+    assert code == 128 and "StartError" in note and "executable file not found" in note, (code, note)
 
 @check("ladder H12c: pytest in installed mode runs with --import-mode=importlib so the source tree does not shadow the package again (viva-biofilm L3)")
 def _l_pytest_importlib():
@@ -2334,6 +2467,199 @@ def _d_entry_tier():
     assert driver.entry_tier("python demo/demo_report.py", "annotation") == "headline"
     assert driver.entry_tier("python studies/tumor-microenvironment/sims/run.py", "annotation") == "headline"
     assert driver.entry_tier("", None) == "none"
+    # rollback: an apt repair after a broken build keeps the regressed spec; anything else rolls back
+    assert driver.follows_through({"reached": "L0"}, "ADD_APT_PKG")
+    assert not driver.follows_through({"reached": "L0"}, "UNPIN_PKG")
+    assert not driver.follows_through({"reached": "L1"}, "ADD_APT_PKG")
+    # aks-noise-8: a linter the agent moved to is not the repo's example...
+    import examples as _ex
+    assert driver.entry_tier("python scripts/lint-workspace.py", "agent") == "helper"
+    assert driver.entry_tier("bash /model/scripts/check-no-local-paths.sh", "agent") == "helper"
+    assert _ex.helper_reason("python tools/lint_all.py", [])
+    assert driver.entry_tier("python demo/composite_report.py", "agent") == "headline"
+    # ...unless the root README presents exactly that command as the run,
+    readme = [{"command": "python scripts/run_model.py", "source": "README.md"}]
+    assert driver.entry_tier("python scripts/run_model.py", "agent", readme) == "headline"
+    # and a nested README does not count as the author's instruction.
+    nested = [{"command": "python scripts/scrape.py", "source": "data/README.md"}]
+    assert driver.entry_tier("python scripts/scrape.py", "agent", nested) == "helper"
+
+@check("driver H30: init refuses a --repo that is not the Job's MODEL_REPO (voided hold-out 6: the agent built another model's directory under bench:biosimulators_tellurium)")
+def _d_init_repo_binding():
+    import types as _ty
+    root, other = _repo({"run.py": "print(1)\n"}), _repo({"run.py": "print(2)\n"})
+    saved = os.environ.get("MODEL_REPO")
+    os.environ["MODEL_REPO"] = str(root)
+    try:
+        args = _ty.SimpleNamespace(repo=str(other), annotation=None, model_id="bench:m", job_id="job-h30", no_memory=True)
+        try:
+            driver.cmd_init(args, driver.load_config(None))
+        except SystemExit as e:
+            assert e.code == 2, e.code
+        else:
+            raise AssertionError("init accepted a repo other than MODEL_REPO")
+    finally:
+        os.environ.pop("MODEL_REPO", None) if saved is None else os.environ.__setitem__("MODEL_REPO", saved)
+
+@check("score: a verdict on a tree that is not the pinned commit is void -- neither a success nor a trial (hold-out 6b: c302 verified on a checkout missing its package)")
+def _s_source_mismatch():
+    import score as _score
+    gt = {"models": {"m": {"buildable": True, "example": "python run.py", "sha": "abc"}}}
+    v = {"model_id": "bench:m", "job_id": "j", "status": "verified", "ladder_reached": "L3", "entrypoint_used": "python run.py",
+         "entrypoint_tier": "headline", "lockfile_sha256": "sha256:x", "image_digest": "sha256:y", "code_revision": "unknown"}
+    res = _score.score([], [v], gt, None)
+    assert res["buildable_trials"] == 0 and res["void_source_mismatch"], res
+    res = _score.score([], [dict(v, code_revision="abc")], gt, None)
+    assert res["buildable_trials"] == 1 and not res["void_source_mismatch"], res
+    # a symbolic ground-truth example (README_PY) is the harness's fixed command, not an alternate
+    gt["models"]["m"]["example"] = "README_PY"
+    res = _score.score([], [dict(v, code_revision="abc", entrypoint_used=examples.README_PY)], gt, None)
+    assert res["success_on_alternate_example"] == 0 and res["build_success"] == 1.0, res
+
+@check("draft: the interpreter default honours a requires-python floor; a native build gets a compiler; L3 runs in a writable copy (aks-rerun-7: cpm and biofilm each lost attempts to all three)")
+def _d_draft_knows_what_the_repo_says():
+    assert baseselect._python_tag({"python": {"requires_python": ">=3.12"}}, {}) == "3.12"
+    assert baseselect._python_tag({"python": {"requires_python": ">=3.9"}}, {}) == "3.11"      # default already satisfies
+    assert baseselect._python_tag({"python": {"requires_python": "<3.11"}}, {}) == "3.9"
+    assert baseselect._python_tag({"python": {}}, {}) == "3.11"
+    stale_ci = {"ci": [{"python_versions": ["3.11"]}], "python": {"requires_python": ">=3.12"}}
+    assert baseselect._python_tag(stale_ci, {}) == "3.12"                                       # CI cannot overrule the project
+    assert baseselect._python_tag({"ci": [{"python_versions": ["3.10"]}], "python": {"requires_python": ">=3.9"}}, {}) == "3.10"
+    root = _repo({"pyproject.toml": '[build-system]\nrequires=["maturin>=1"]\nbuild-backend="maturin"\n[project]\nname="m"\nversion="0"\nrequires-python=">=3.12"\ndependencies=["numpy"]\n',
+                  "m/__init__.py": "", "run.py": "import m\n"})
+    ev = evidence.scan(str(root))
+    choice = baseselect.select(ev, {})
+    s = driver.draft_spec(ev, {}, choice, "sha256:" + "0" * 64, "kaniko")
+    assert choice.base_image == "python:3.12-slim" and "build-essential" in s.apt_packages and s.mount.writable_copy, (choice, s)
+
+@check("driver: a pin the index does not have for this interpreter is refused before it costs a build; an unknown index has no opinion (viva-amici amici==1.6.2, viva-simbio process-bigraph==0.0.66)")
+def _d_index_versions():
+    saved = driver._pypi_json
+    driver._pypi_json = lambda _n: {"releases": {
+        "1.0.0": [{"requires_python": ">=3.9"}], "1.0.1": [{"requires_python": ">=3.9"}],
+        "1.2.0": [{"requires_python": ">=3.12"}], "1.10.0": [{"requires_python": ">=3.12"}], "0.9": [{"yanked": True}]}}
+    try:
+        have = driver.index_versions("amici")
+        assert have["3.11"] == ["1.0.0", "1.0.1"] and have["3.13"][-1] == "1.10.0", have       # numeric order, not text
+    finally:
+        driver._pypi_json = saved
+    assert driver.index_versions("amici") == {}
+
+@check("logs: key_lines pulls the failure-naming lines from the whole log, not its tail")
+def _l_key_lines():
+    text = "CMake Error: No CMAKE_C_COMPILER could be found.\n" + "noise line\n" * 900 + "ERROR: Could not build wheels for amici\n"
+    got = logs.key_lines(text)
+    assert got[0].startswith("CMake Error") and got[-1].startswith("ERROR: Could not build") and len(got) == 2, got
+
+@check("rules from aks-rerun-7: rustc's missing linker is the missing compiler; a build hook without npm gets nodejs+npm")
+def _c_rerun7_rules():
+    for txt in ("CMake Error: CMAKE_CXX_COMPILER not set, after EnableLanguage",
+                "CMake Error at CMakeLists.txt:3 (project):\n  No CMAKE_C_COMPILER could be found."):
+        c = classify.classify(txt + "\nERROR: Failed building wheel for pymem3dg", rung="L0")
+        assert (c.action, c.arg, c.rule) == ("ADD_APT_PKG", "build-essential", "no_compiler"), c
+    c = classify.classify("error: linker `cc` not found\n  = note: No such file or directory (os error 2)", rung="L0")
+    assert (c.failure_class, c.action, c.arg, c.rule) == ("COMPILE_ERROR", "ADD_APT_PKG", "build-essential", "no_compiler"), c
+    hook = "RuntimeError: loom bundle not built \u2014 npm not found on PATH.\nerror: metadata-generation-failed"
+    c = classify.classify(hook, rung="L0")
+    assert (c.action, c.arg, c.rule) == ("ADD_APT_PKG", "nodejs npm", "no_npm"), c
+
+@check("policy 13 Nov: Node and headless Chrome are ordinary system packages; npm dependencies are baked at build time, never fetched at run time (viva-artistoo, viva-biofilm)")
+def _c_policy_node_chrome():
+    c = classify.classify("pbg_artistoo.runtime.NodeUnavailableError: Node.js is required to run Artistoo but `node` was not found on PATH.", rung="L3", exit_code=1)
+    assert (c.action, c.arg, c.rule) == ("ADD_APT_PKG", "nodejs npm", "no_npm"), c
+    msg = ("`npm` was not found on PATH to install it. Install Node.js/npm, then run `npm install` in "
+           "/usr/local/lib/python3.11/site-packages/pbg_artistoo/node_bridge.")
+    c = classify.classify(msg, rung="L3", exit_code=1)
+    assert (c.action, c.arg) == ("NPM_INSTALL_DIR", "/usr/local/lib/python3.11/site-packages/pbg_artistoo/node_bridge"), c
+    after = patch.apply(spec(), c.action, c.arg).spec
+    text = render(after).text
+    assert "npm install --no-audit --no-fund" in text and {"nodejs", "npm", "git"} <= set(after.apt_packages), text
+    assert text.index("kind=pkg") < text.index("npm install") if "kind=pkg" in text else True
+    for bad in ("relative/dir", "/a/../etc", "/x; rm -rf /"):
+        try:
+            patch.apply(spec(), "NPM_INSTALL_DIR", bad)
+        except patch.PatchError:
+            continue
+        raise AssertionError(f"NPM_INSTALL_DIR accepted {bad!r}")
+    c = classify.classify("ValueError: \nKaleido requires Google Chrome to be installed.\n    $ plotly_get_chrome", rung="L3", exit_code=1)
+    assert (c.action, c.arg, c.rule) == ("ADD_APT_PKG", "chromium", "kaleido_chrome"), c
+
+@check("policy 13 Nov: README python blocks and R vignettes are the repo's example -- run verbatim from the mounted repo, chosen over the test suite, never over a documented script")
+def _x_readme_and_vignettes():
+    import examples as _ex, subprocess as _sp, shlex as _sh
+    fence = "`" * 3
+    readme = f"# pkg\n{fence}sh\npip install pkg\n{fence}\n{fence}py\nimport json\nx = 2\n{fence}\ntext\n{fence}python\nprint('README_RAN', x + 1)\n{fence}\n{fence}R\nlibrary(pkg)\n{fence}\n"
+    root = _repo({"README.md": readme, "pkg/__init__.py": "", "tests/test_a.py": "def test_a(): pass\n"})
+    ex = _ex.discover(root, ["README.md", "pkg/__init__.py", "tests/test_a.py"])
+    assert ex[0]["command"] == _ex.README_PY and _ex.auto_choosable(ex[0]), ex
+    assert _ex.is_command(_ex.README_PY) and _ex.grounded(root, _ex.README_PY, ex) is None
+    out = _sp.run(_sh.split(_ex.README_PY.replace("python", sys.executable, 1)), cwd=root, capture_output=True, text=True)
+    assert out.returncode == 0 and "README_RAN 3" in out.stdout, out                   # both blocks, in order, one program
+    cmd, src, _ = driver.choose_entry({}, {"examples": ex}, [])
+    assert cmd == _ex.README_PY and driver.entry_tier(cmd, src) == "headline", (cmd, src)
+    root2 = _repo({"README.md": readme + f"{fence}sh\npython demo/run.py\n{fence}\n", "demo/run.py": "print(1)\n"})
+    ex2 = _ex.discover(root2, ["README.md", "demo/run.py"])
+    assert driver.choose_entry({}, {"examples": ex2}, [])[0] == "python demo/run.py", ex2  # a documented script still wins
+    r = _repo({"DESCRIPTION": "Package: p\nSuggests: knitr, dplyr\n", "NAMESPACE": "", "vignettes/p.Rmd": "x", "vignettes/_child.Rmd": "x",
+               "tests/testthat/test-a.R": "x", "tests/testthat.R": "x"})
+    exr = _ex.discover(r, ["DESCRIPTION", "vignettes/p.Rmd", "vignettes/_child.Rmd", "tests/testthat/test-a.R", "tests/testthat.R"])
+    vig = _ex.vignette_command("vignettes/p.Rmd")
+    assert [e["command"] for e in exr if e["source"] == "vignettes"] == [vig], exr
+    assert driver.choose_entry({}, {"examples": exr}, [])[0] == vig and driver.entry_tier(vig, "repo_example") == "headline"
+    assert ladder.entry_from_command(vig)["kind"] == "none" and _sh.split(vig)[:2] == ["Rscript", "-e"]
+    need = dict(driver.runner_deps(vig, "renv", {"r": {"suggests": ["dplyr"]}}))
+    assert "knitr" in need and "dplyr" in need, need
+
+@check("driver: ADD_PKG of a name the repo declares from git installs that git source, not the same-named index project (aks-rerun-7: viva-membrane-actin's optional pbg-mem3dg)")
+def _d_add_pkg_declared_source():
+    vcs = {"pbg-mem3dg": "git:https://github.com/o/pbg-mem3dg.git#" + "e" * 40, "local-sib": "path:../sib"}
+    got = driver.declared_source_arg("pbg_mem3dg", vcs)
+    assert got == "pbg-mem3dg @ git+https://github.com/o/pbg-mem3dg@" + "e" * 40, got
+    for same in ("scipy", "scipy>=1.10", "BH Rcpp", "local-sib"):       # index names, families, path sources: untouched
+        assert driver.declared_source_arg(same, vcs) == same, same
+    out = patch.apply(spec(), "ADD_PKG", got).spec.pkg_specs
+    assert got in out and "@" not in [s.strip() for s in out], out      # one requirement, not split on spaces
+
+@check("driver M7: git sources a git dependency itself needs are added as direct references -- from the lockfile's closure at its shas, else from the dependency's own [tool.uv.sources] (hold-out 6b: vivarium-workbench -> viva-basic-processes / viva-marketplace, four repos at L0)")
+def _d_transitive_git():
+    wb = "git+https://github.com/o/workbench@" + "a" * 40
+    # 1. lockfile closure: git children at their locked sha, through a registry package too; no network
+    lock = {"graph": {"workbench": ["numpy", "basic", "mid"], "mid": ["deep"], "basic": [], "deep": [], "numpy": []},
+            "sources": {"workbench": "git:https://github.com/o/workbench.git?branch=main#" + "a" * 40, "numpy": "registry:https://pypi.org/simple",
+                        "mid": "registry:https://pypi.org/simple",
+                        "basic": "git:https://github.com/o/basic.git?branch=main#" + "b" * 40, "deep": "git:https://github.com/o/deep.git#" + "c" * 40}}
+    def no_net(ref):
+        raise AssertionError("the lockfile answers this; no fetch")
+    got = driver.transitive_git_sources({"workbench": wb}, lock, no_net)
+    assert got == {"basic": ("git+https://github.com/o/basic@" + "b" * 40, "workbench"),
+                   "deep": ("git+https://github.com/o/deep@" + "c" * 40, "workbench")}, got
+    # 2. no lock: the dependency's pyproject, recursively; dev-only and path sources stay out
+    pages = {"git+https://github.com/o/workbench@main": """
+[project]
+dependencies = ["numpy", "viva-basic-processes", "viva_catalog>=1"]
+[tool.uv.sources]
+viva-basic-processes = { git = "https://github.com/o/basic.git", branch = "main" }
+viva-catalog = { git = "https://github.com/o/marketplace.git", rev = "4e72e3b" }
+devtool = { git = "https://github.com/o/devtool.git" }
+sibling = { path = "../sibling" }
+""", "git+https://github.com/o/basic@main": """
+[project]
+dependencies = ["leaf"]
+[tool.uv.sources]
+leaf = { git = "https://github.com/o/leaf.git", tag = "v1" }
+"""}
+    asked = []
+    def fetch(ref):
+        asked.append(ref)
+        return pages.get(ref, "")
+    got = driver.transitive_git_sources({"workbench": "git+https://github.com/o/workbench@main"}, {}, fetch)
+    assert got == {"viva-basic-processes": ("git+https://github.com/o/basic@main", "workbench"),
+                   "viva-catalog": ("git+https://github.com/o/marketplace@4e72e3b", "workbench"),
+                   "leaf": ("git+https://github.com/o/leaf@v1", "viva-basic-processes")}, got
+    assert "devtool" not in got and "sibling" not in got
+    # a fetch that fails or returns junk adds nothing and does not raise
+    assert driver.transitive_git_sources({"x": "git+https://github.com/o/x@main"}, {}, lambda r: "not [toml") == {}
+    assert driver._fetch_pyproject("git+https://gitlab.com/o/x@main") == ""        # ponytail ceiling: GitHub only
 
 # ---------------------------------------------------------------- sprint before hold-out 6
 
@@ -2515,13 +2841,15 @@ def _e_optional_groups():
     assert "plotly" in d and "pytest" in d and "pbg-mem3dg" not in d and "cupy" not in d, d
     assert set(ev["python"]["optional_groups_skipped"]) == {"sim", "gpu"}, ev["python"]["optional_groups_skipped"]
 
-@check("builder: Kaniko's working directory is on the work claim (--kaniko-dir), not the container root filesystem")
+@check("builder: no --kaniko-dir (Kaniko deletes /kaniko, where the registry Secret is mounted read-only); a Kaniko usage banner is an infra failure, not the model's")
 def _b_kaniko_dir():
     import builder as _b
     class C: namespace = "ns"
     m = _b.K8sBuilder("job-x", C(), "reg", "pvc", "/work")._pod_manifest("p", "reg/envbuild:t", "/work/context", 600)
     args = m["spec"]["containers"][0]["args"]
-    assert any(a.startswith("--kaniko-dir=/work/kaniko") or a == "--kaniko-dir=" + _b._POD_WORK + "/kaniko" for a in args), args
+    assert not any(a.startswith("--kaniko-dir") for a in args), args
+    c = classify.classify("Error: unlinkat //kaniko/.docker/config.json: read-only file system\nUsage:\n  executor [flags]\n  executor [command]\n", rung="L0")
+    assert c.failure_class == "INFRA_UNAVAILABLE", c
 
 @check("driver: choose_entry prefers a documented script over a test runner when both are repo examples (viva-mgen: README has `pytest` and a study run)")
 def _d_choose_script_over_tests():
@@ -2533,6 +2861,286 @@ def _d_choose_script_over_tests():
     assert cmd2 == "pytest"
     assert driver.is_test_runner("Rscript -e 'testthat::test_local()'") and driver.is_test_runner("python -m pytest -q") and not driver.is_test_runner("python run.py tests/data.csv")
     assert driver.entry_tier("python -m pytest", "repo_example") == "tests" and driver.entry_tier("python run.py", "annotation") == "headline"
+
+@check("resolve: a proof of no-solution refuses, a missing wheel adds the toolchain, anything else is no opinion; git lines are never resolved")
+def _resolve_first():
+    from envspec import EnvSpec
+    NOVER = "  × No solution found when resolving dependencies:\n  ╰─▶ Because there is no version of amici==1.6.2 and you require\n      amici==1.6.2, we can conclude that your requirements are unsatisfiable.\n"
+    NOWHEEL = ("  × No solution found when resolving dependencies:\n  ╰─▶ Because all versions of amici have no usable wheels and you require\n      amici, we can conclude\n\n"
+               "hint: Wheels are required for `amici` because building from source is disabled for all packages (i.e., with `--no-build`)\n")
+    seen = []
+    def run(reqs, py):
+        seen.append((list(reqs), py))
+        if any(r.startswith("amici==1.6.2") for r in reqs): return 1, NOVER
+        if any(r.startswith("amici") for r in reqs): return 1, NOWHEEL
+        if "old-only" in reqs and py != "3.10": return 1, NOVER.replace("amici==1.6.2", "old-only")
+        if "distutils" in reqs: return 1, "No solution found when resolving dependencies: Because there are no versions of distutils and you require distutils, we can conclude"
+        return 0, ""
+    r = resolve.check(["amici==1.6.2", "numpy"], "3.11", run)
+    assert r["ok"] is False and "no version of amici==1.6.2" in r["problem"] and "×" not in r["problem"], r
+    r = resolve.check(["amici", "numpy", "wb @ git+https://github.com/x/wb@abc", "-e .", "/model"], "3.11", run)
+    assert r == {"ok": True, "needs_build": ["amici"], "problem": None}, r
+    assert all("git+" not in x and x not in ("-e .", "/model") for reqs, _ in seen for x in reqs), seen
+    assert resolve.check(["numpy"], "3.11", lambda *_: (2, "error: network unreachable"))["ok"] is None
+    assert resolve.check(["numpy"], "3.11")["ok"] is None                      # the suite's offline stub
+    assert resolve.best_python(["old-only"], ["3.12", "3.11", "3.10"], run)[0] == "3.10"
+    # driver: the draft moves interpreter, gains the toolchain, and reports an unresolvable set
+    old = resolve._uv
+    try:
+        resolve._uv = run
+        f = []
+        sp = driver.resolve_first(EnvSpec(base_image="python:3.12-slim", base_digest="sha256:" + "a" * 64, pkg_specs=["old-only", "amici"]), ">=3.10", f)
+        assert sp.base_image == "python:3.10-slim" and sp.base_digest == "" and "build-essential" in sp.apt_packages, sp
+        assert {x["code"] for x in f} == {"interpreter_from_resolution", "source_build_expected"}, f
+        f = []
+        sp = driver.resolve_first(EnvSpec(base_image="python:3.13-slim", base_digest="", pkg_specs=["distutils", "numpy"]), None, f)
+        assert sp.pkg_specs == ["numpy"] and [x["code"] for x in f] == ["requirement_not_on_index"], (sp.pkg_specs, f)
+        ok = EnvSpec(base_image="python:3.11-slim", base_digest="", pkg_specs=["numpy"])
+        bad = EnvSpec(base_image="python:3.11-slim", base_digest="", pkg_specs=["numpy", "amici==1.6.2"])
+        assert "amici==1.6.2" in driver.resolution_refusal(ok, bad)
+        assert driver.resolution_refusal(bad, bad) is None                      # nothing about packages changed
+        worse = EnvSpec(base_image="python:3.11-slim", base_digest="", pkg_specs=["amici==1.6.2"])
+        assert driver.resolution_refusal(bad, worse) is None                    # already broken: do not block the repair
+        conda = EnvSpec(base_image="mambaorg/micromamba:1.5", base_digest="", pkg_manager="conda", pkg_specs=["amici==1.6.2"])
+        assert driver.resolution_refusal(ok, conda) is None
+    finally:
+        resolve._uv = old
+
+@check("live: the scratch pod holds no credential and uses no exec; a step that succeeded is not re-run; a new base starts a new pod; a run carries the image ENV and the mounts")
+def _live_session():
+    import tempfile, live as _live
+    _live.registry.image_shell = lambda ref: None             # offline: no registry
+    from envspec import EnvSpec, MountContract
+    class C(FakeClient):
+        def get_pod(self, name): return {"status": {"phase": "Running"}}
+    with tempfile.TemporaryDirectory() as d:
+        work, models = Path(d) / "work", Path(d) / "models"
+        (models / "bench-x" / "1.0").mkdir(parents=True)
+        c, st = C(), {}
+        s = _live.LiveSession("job-x", c, st, "wpvc", str(work), "mpvc", str(models), str(models / "bench-x" / "1.0"))
+        ran, fail = [], {"needle": None}
+        _orig_chmod = Path.chmod
+        Path.chmod = lambda self, mode: (_ for _ in ()).throw(PermissionError(1, "Operation not permitted"))  # Azure Files
+        def fake_exec(script, timeout_s):
+            ran.append(script)
+            bad = fail["needle"] and fail["needle"] in script
+            return (1, "E: Unable to locate package nope", 1.0) if bad else (0, "", 1.0)
+        s._exec = fake_exec
+        dg = "sha256:" + "a" * 64
+        spec = EnvSpec(base_image="python:3.12-slim", base_digest=dg, apt_packages=["git"], pkg_specs=["numpy"],
+                       env_vars={"FOO": "bar baz"}, mount=MountContract(workdir="/model/demo"))
+        b = s.build(spec, "", 600)
+        Path.chmod = _orig_chmod
+        ran = [x for x in ran if x != "true\n"]                  # the start-up handshake
+        assert b.ok and b.image_ref == "live" and b.vertices_total == len(ran) >= 4, (b, len(ran))
+        m = c.created[0]; ps = m["spec"]; ct = ps["containers"][0]
+        # the pull secret is the kubelet's (never a volume); no token, no secret mounted
+        assert ps["automountServiceAccountToken"] is False and ps["imagePullSecrets"] == [{"name": "envbuild-registry-auth"}] and ps["activeDeadlineSeconds"] > 0
+        assert len(ps["containers"]) == 1 and "initContainers" not in ps
+        assert all("secret" not in v for v in ps["volumes"]), ps["volumes"]
+        assert ct["image"] == f"python:3.12-slim@{dg}" and ct["securityContext"]["allowPrivilegeEscalation"] is False
+        # the run-time contract is mounted at its real paths, as a verification pod mounts it
+        vm = {v["mountPath"]: v for v in ct["volumeMounts"]}
+        assert vm["/model"]["name"] == "models" and vm["/model"]["readOnly"] is True and vm["/model"]["subPath"] == "bench-x/1.0", vm
+        assert vm["/inputs"]["subPath"] == "job-x/inputs" and vm["/outputs"]["subPath"] == "job-x/outputs", vm
+        # a repair that adds one apt package re-runs the apt step and nothing else
+        n0 = len(ran); spec.apt_packages = ["git", "g++"]
+        b = s.build(spec, "", 600)
+        assert b.ok and len(ran) == n0 + 1 and "g++" in ran[-1] and b.cache_hits >= 3, (len(ran) - n0, b)
+        # a failing step is reported against its spec field and is retried next round
+        spec.apt_packages = ["git", "g++", "nope"]; fail["needle"] = "nope"
+        b = s.build(spec, "", 600)
+        assert not b.ok and (b.failed_step_kind, b.failed_step_field) == ("apt", "apt_packages") and "Unable to locate" in b.stderr, b
+        fail["needle"] = None; n0 = len(ran)
+        assert s.build(spec, "", 600).ok and len(ran) == n0 + 1
+        # a failure at the package step still reports the steps it reused before it
+        spec.pkg_specs = ["numpy", "nope-pkg"]; fail["needle"] = "nope-pkg"
+        b = s.build(spec, "", 600)
+        assert not b.ok and b.failed_step_kind == "pkg" and b.cache_hits == 2 and b.vertices_total == 1, b
+        fail["needle"] = None; spec.pkg_specs = ["numpy"]
+        # ladder runs: image ENV, per-run env, mounts as links, workdir, the command
+        r = s.climb_with(spec).run("live", "/x", ["python", "demo.py", "a b"], spec.mount, 60, env={"ENVBUILD_X": "1"})
+        sc = ran[-1]
+        assert r.ok and "export FOO='bar baz'" in sc and "export ENVBUILD_X=1" in sc and "cd /model/demo" in sc, sc
+        assert "python demo.py 'a b'" in sc and "ln -s" not in sc, sc
+        # a base with a configured SHELL (micromamba) runs build steps through it, as Kaniko does
+        _live.registry.image_shell = lambda ref: ["/usr/local/bin/_dockerfile_shell.sh"]
+        spec.base_image = "mambaorg/micromamba:1.5"
+        assert s.build(spec, "", 600).ok
+        runs = [x for x in ran if "apt-get" in x]
+        assert runs and "exec /usr/local/bin/_dockerfile_shell.sh '" in runs[-1], runs[-1][-300:]
+        _live.registry.image_shell = lambda ref: None
+        spec.base_image = "python:3.12-slim"
+        # installed mode copies the source instead of linking it; the changed key starts a new pod
+        spec.install_mode = "installed"
+        assert s.build(spec, "", 600).ok and len(c.created) == 3
+        assert any("cp -a /envbuild-src/. /model/" in x for x in ran)
+        vm = {v["mountPath"]: v for v in c.created[-1]["spec"]["containers"][0]["volumeMounts"]}
+        assert "/envbuild-src" in vm and "/model" not in vm, vm                 # installed: source aside, copied in
+        s.cleanup("job-x")
+        assert len(c.deleted) == 3 and st["pod"] is None
+
+@check("classify: `cannot import name` from the repo's own package is never a pin of that package (pass 7, viva-mgen: PIN_PKG viva_mgen==0.1.0)")
+def _c_cannot_import_own():
+    txt = "ImportError: cannot import name 'fig2_growth' from 'viva_mgen.composites' (/usr/local/lib/python3.11/site-packages/viva_mgen/composites/__init__.py)"
+    c = classify.classify(txt, rung="L3", local_modules=["viva_mgen"], install_mode="installed")
+    assert (c.failure_class, c.action, c.rule) == ("RUNTIME_ERROR", None, "cannot_import_name"), c
+    c = classify.classify(txt, rung="L3", source_tops=["viva_mgen"], install_mode="mounted")
+    assert (c.failure_class, c.action) == ("IMPORT_PATH_ERROR", "FIX_MOUNT_CONTRACT"), c
+    c = classify.classify(txt.replace("/usr/local/lib/python3.11/site-packages", "/model"), rung="L3",
+                          local_modules=["viva_mgen"], install_mode="mounted")
+    assert c.failure_class == "RUNTIME_ERROR" and c.action is None, c
+    # a dependency's missing name is still a pin of the dependency
+    c = classify.classify("ImportError: cannot import name 'composite_spec' from 'process_bigraph' (/usr/local/lib/python3.12/site-packages/process_bigraph/__init__.py)", rung="L2", local_modules=["viva_simbio"])
+    assert (c.failure_class, c.action) == ("ABI_MISMATCH", "PIN_PKG") and c.arg.replace("_", "-") == "process-bigraph", c
+    c = classify.classify(txt, rung="L1", local_modules=["viva_mgen"])
+    assert (c.failure_class, c.action) == ("ABI_MISMATCH", "PIN_PKG"), c        # L1: no code mounted, so it is a dependency
+
+@check("verdict: every close rests on a clean attempt -- never verified, failed or escalated straight from a live rehearsal")
+def _d_verdict_needs_clean():
+    clean_pass = {"job_id": "j", "last": {"ok": True, "live": False}, "best": {"image_digest": "sha256:x"}}
+    live_pass = {"job_id": "j", "last": {"ok": True, "live": True}, "best": {"image_digest": "sha256:x"}}
+    live_fail = {"job_id": "j", "last": {"ok": False, "live": True}, "best": {}}
+    clean_fail = {"job_id": "j", "last": {"ok": False, "live": False}, "best": {}}
+    assert driver.verdict_refusal("verified", clean_pass) is None
+    assert "live rehearsal" in driver.verdict_refusal("verified", live_pass)
+    assert "not a pass" in driver.verdict_refusal("verified", clean_fail)
+    assert driver.verdict_refusal("escalated", live_fail) and driver.verdict_refusal("failed", live_fail)
+    assert driver.verdict_refusal("escalated", clean_fail) is None and driver.verdict_refusal("failed", clean_fail) is None
+    assert driver.verdict_refusal("error", live_fail) is None and driver.verdict_refusal("budget_exhausted", live_fail) is None
+
+@check("bench: every ground-truth and manifest file parses, and each model names buildable + example (eeeac71 shipped an unparseable ground truth)")
+def _bench_files_parse():
+    import yaml as _y
+    for f in sorted((ROOT / "bench").glob("*.yaml")):
+        d = _y.safe_load(f.read_text(encoding="utf-8"))
+        if "ground_truth" in f.name:
+            for k, v in d["models"].items():
+                assert "buildable" in v and "example" in v, (f.name, k)
+
+# ---------------------------------------------------------------- explore-sbml-1 (annotated SBML entries)
+RR = ("python -c \"import roadrunner,sys; print(roadrunner.RoadRunner(sys.argv[1]).simulate(0, "
+      "float(sys.argv[2]), 1000))\" <MODEL> <END_TIME>")
+RR_ARGS = [{"name": "MODEL", "default": "Malinzi2018.xml", "position": 1},
+           {"name": "END_TIME", "default": 10.0, "position": 2}]
+
+@check("examples: `sys.argv[1]` inside `python -c` code is not a placeholder; `<SLUG>` outside it is")
+def _ex_placeholder_inline_code():
+    assert not examples.has_placeholder("python -c \"import sys; print(sys.argv[1])\" model.xml")
+    assert not examples.has_placeholder("Rscript -e 'x <- c(1,2)[1]'")
+    assert examples.has_placeholder("python run.py <SLUG>") and examples.has_placeholder(RR)
+
+@check("examples: annotated `<BLANK>`s are filled from `arguments` defaults; one without a default stays unfilled")
+def _ex_fill_placeholders():
+    filled = examples.fill_placeholders(RR, RR_ARGS)
+    assert filled.endswith(" Malinzi2018.xml 10.0") and not examples.has_placeholder(filled), filled
+    by_pos = examples.fill_placeholders("run <A> <B>", [{"name": "x", "default": 2, "position": 2},
+                                                         {"name": "y", "default": 1, "position": 1}])
+    assert by_pos == "run 1 2", by_pos
+    assert examples.fill_placeholders(RR, [RR_ARGS[0], {"name": "END_TIME", "default": None, "position": 2}]) == RR
+
+@check("examples: SET_ENTRYPOINT to an annotated entry is grounded, with batch flags or other blank values; an unannotated command on the same file is not (explore-sbml-1)")
+def _ex_grounded_annotated():
+    root = _repo({"k.ode": "", "k-octave.m": "", "Malinzi2018.xml": ""})
+    ann = ["xppaut k.ode", "octave-cli k-octave.m", RR]
+    assert examples.grounded(root, "octave-cli k-octave.m", [], annotated=ann) is None
+    assert examples.grounded(root, "xppaut -silent k.ode", [], annotated=ann) is None
+    rr = examples.fill_placeholders(RR, RR_ARGS).replace(" 10.0", " 0.05")
+    assert examples.grounded(root, rr, [], annotated=ann) is None, rr
+    assert examples.grounded(root, "cat k.ode", [], annotated=ann)                  # same file, not the annotated run
+    assert examples.grounded(root, "xppaut -silent k.ode", [])                       # no annotation: still refused
+
+@check("evidence: an annotated entry whose blanks all have defaults reads as a runnable command; init picks it")
+def _e_annotation_filled():
+    d = Path(tempfile.mkdtemp())
+    (d / "execution.yaml").write_text(json.dumps({"execution": {"entry_points": [
+        {"command": RR, "arguments": RR_ARGS}, {"command": "CopasiSE Malinzi2018.cps", "arguments": []}]}}))
+    ann = evidence.read_annotation(d)
+    ep = ann["entry_points"][0]
+    assert ep["command_template"] == RR and ep["command"].endswith("Malinzi2018.xml 10.0"), ep
+    root = _repo({"Malinzi2018.xml": "", "Malinzi2018.cps": ""})
+    findings = examples.check_annotation(root, ann, [])
+    assert not any(f["code"] == "placeholder_args" for f in findings), findings
+    assert driver.choose_entry(ann, {"examples": []}, findings)[0] == ep["command"]
+
+@check("draft_spec: an annotation `system` name that is not a Debian package (`CopasiSE`) is dropped with a finding, not handed to apt")
+def _d_draft_apt_names():
+    root = _repo({"model.xml": "<sbml/>"})
+    ev = evidence.scan(root)
+    ann = {"system_deps": ["xppaut", "CopasiSE"]}
+    s = driver.draft_spec(ev, ann, baseselect.select(ev, ann), "sha256:" + "a" * 64, "kaniko")
+    assert "xppaut" in s.apt_packages and "CopasiSE" not in s.apt_packages, s.apt_packages
+    assert "CopasiSE" in driver.draft_spec.dropped_deps, driver.draft_spec.dropped_deps
+
+@check("ladder + verdict: a silent exit 0 with no files is a weak L3, and `verified` is refused on any weak L3 (explore-sbml-2: an Octave export that never called main())")
+def _l3_no_trace():
+    from envspec import EnvSpec
+    def climb_with(log, files=()):
+        class V:
+            def run(self, image_ref, code_ref, cmd, mount, timeout_s, **kw):
+                return ladder.RunResult(True, 0, "", log)
+            def outputs_listing(self): return list(files)
+        sp = EnvSpec(base_image="python:3.12-slim", base_digest="sha256:" + "a" * 64)
+        return ladder.climb(V(), "img", "/models/m/1.0", sp, {"kind": "none", "value": ""}, "octave-cli x.m", 60)
+    silent = climb_with("  \n")
+    assert silent.reached == "L3" and silent.notes["l3_claim"].startswith("weak: exit 0 with no output"), silent.notes
+    assert not climb_with("t=100 C=0.547\n").notes["l3_claim"].startswith("weak")
+    assert not climb_with("", files=["out/trace.csv"]).notes["l3_claim"].startswith("weak")
+    st = {"job_id": "j", "best": {"image_digest": "sha256:x"},
+          "last": {"ok": True, "live": False, "l3_claim": silent.notes["l3_claim"]}}
+    assert "weakly" in driver.verdict_refusal("verified", st)
+    assert driver.verdict_refusal("escalated", st) is None                 # an honest close stays open
+    st["last"]["l3_claim"] = "ran clean; no declared file outputs to verify"
+    assert driver.verdict_refusal("verified", st) is None
+    # The attempt's hint agrees with the verdict (explore-sbml-3 was told "close verified" over silence).
+    assert "will be refused" in driver.attempt_next("j", False, silent.notes["l3_claim"])
+    assert "--status verified" in driver.attempt_next("j", False, "ran clean; no declared file outputs to verify")
+    assert "rehearsal" in driver.attempt_next("j", True, None)
+
+@check("live: a driver killed mid-round never reuses a step number already on disk (explore-sbml-2: Azure Files refused the rename)")
+def _live_step_number_from_disk():
+    import tempfile, threading, live as _live
+    class C(FakeClient):
+        def get_pod(self, name): return {"status": {"phase": "Running"}}
+    with tempfile.TemporaryDirectory() as d:
+        st = {"gen": 1, "n": 1, "pod": "p"}
+        s = _live.LiveSession("job-x", C(), st, "wpvc", d, "mpvc", d, d)
+        x = Path(d) / "job-x" / "live1"
+        # state says 1, but 2 and 3 ran under a driver that died before saving: next is 4
+        for f in ("in/1.sh", "out/1.rc", "in/2.sh", "out/2.log", "out/2.rc", "in/3.sh", "out/3.rc"):
+            (x / f).parent.mkdir(parents=True, exist_ok=True); (x / f).write_text("0")
+        def loop():                                  # the container's side: answer what arrives
+            for _ in range(100):
+                if (x / "in" / "4.sh").exists():
+                    (x / "out" / "4.log").write_text("ok"); (x / "out" / "4.rc").write_text("0"); return
+                time.sleep(0.05)
+        t = threading.Thread(target=loop); t.start()
+        got = s._exec("true\n", 5); t.join()
+        assert got[:2] == (0, "ok") and st["n"] == 4, (got, st)
+
+@check("k8s: every created pod is owned by the agent's pod when the downward API names it; unset adds nothing; the caller's manifest is not mutated")
+def _k8s_pod_owner():
+    c = k8s.Client("https://x", "default")
+    c.api = lambda method, path, body=None, **_: body
+    pod = {"kind": "Pod", "metadata": {"name": "envbuild-job-x-a1"}, "spec": {}}
+    saved = {k: os.environ.pop(k, None) for k in ("ENVBUILD_OWNER_POD_NAME", "ENVBUILD_OWNER_POD_UID")}
+    try:
+        assert "ownerReferences" not in c.create_pod(pod)["metadata"]
+        os.environ.update(ENVBUILD_OWNER_POD_NAME="envbuild-20261204-x-abcde", ENVBUILD_OWNER_POD_UID="1234-uid")
+        sent = c.create_pod(pod)["metadata"]
+        assert sent["name"] == "envbuild-job-x-a1" and sent["ownerReferences"] == [
+            {"apiVersion": "v1", "kind": "Pod", "name": "envbuild-20261204-x-abcde", "uid": "1234-uid"}], sent
+        assert "ownerReferences" not in pod["metadata"], "caller's manifest was mutated"
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+    import yaml as _y
+    env = {e["name"]: e for e in _y.safe_load((ROOT / "deploy" / "agent-job.yaml").read_text(encoding="utf-8"))
+           ["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert env["ENVBUILD_OWNER_POD_NAME"]["valueFrom"]["fieldRef"]["fieldPath"] == "metadata.name"
+    assert env["ENVBUILD_OWNER_POD_UID"]["valueFrom"]["fieldRef"]["fieldPath"] == "metadata.uid"
 
 # ---------------------------------------------------------------- report
 if __name__ == "__main__":

@@ -1,0 +1,61 @@
+run: fresh-2-luna   trials: 20   buildable trials: 20
+
+  build success         25.0 %   (95% CI 11-47 %)
+  of which in scope    4/11   (cannot succeed under current policy: brian2cuda, cleo, gems, mepognn, momentclosure-jl, nanodna-nanorobot-simulation, py-mcmd, reina-model, sbmltoolkit-jl)
+  verdict correctness   25.0 %
+  false-verified       0
+  succeeded after correcting the annotation: 5
+  verified on a test suite only (not counted): 2
+  verified on a maintenance script (not counted): 0
+  verified on a usage banner only (not counted): 0
+  of the successes, started from memory:       0
+  of the successes, on an alternate shipped example: 4
+
+  failure attribution (buildable, non-success):
+    builder        9
+    annotation     3
+    policy:alternate_example 2
+    unattributed   1
+
+  median charged attempts   1.0
+  per success: builds 1, wall clock 5.8 min, live rounds 3.5
+  infra retries (uncharged) 0
+  LLM-fallback share         46.2 %
+  failed_step_index cover.  100.0 %
+
+  per model:
+    biosimspace            buildable              trials=1 success=0 correct=0
+    bonesis                buildable              trials=1 success=1 correct=1
+    brian2cuda             buildable              trials=1 success=1 correct=1
+    cbmpy                  buildable              trials=1 success=0 correct=0
+    cleo                   buildable              trials=1 success=0 correct=0
+    fly-brain              buildable              trials=1 success=0 correct=0
+    gems                   buildable              trials=1 success=0 correct=0
+    lad-seir-calibration   buildable              trials=1 success=1 correct=1
+    mepognn                buildable              trials=1 success=0 correct=0
+    momentclosure-jl       buildable              trials=1 success=0 correct=0
+    myokit                 buildable              trials=1 success=1 correct=1
+    nanodna-nanorobot-simulation buildable              trials=1 success=0 correct=0
+    on-growth-and-form     buildable              trials=1 success=0 correct=0
+    opqua                  buildable              trials=1 success=0 correct=0
+    pasmopy                buildable              trials=1 success=1 correct=1
+    py-mcmd                buildable              trials=1 success=0 correct=0
+    pymanga                buildable              trials=1 success=0 correct=0
+    reina-model            buildable              trials=1 success=0 correct=0
+    sbi4abm                buildable              trials=1 success=0 correct=0
+    sbmltoolkit-jl         buildable              trials=1 success=0 correct=0
+      - sbi4abm              job-2026-12-01-1749: failed@L0 UNKNOWN -> builder  ran=? [none]
+      - cbmpy                job-2026-12-01-e0d5: escalated@L2 RUNTIME_ERROR -> annotation  ran=pytest [repo_example]
+      - gems                 job-2026-12-01-ed04: escalated@L2 RUNTIME_ERROR -> annotation  ran=julia --project=docs/ docs/make.jl [repo_example]
+      - opqua                job-2026-12-01-95c7: escalated@L2 RUNTIME_ERROR -> unattributed  ran=python examples/tutorials/basic_example.py [agent]
+      - reina-model          job-2026-12-01-87fd: failed@L1 MOUNT_CONTRACT_ERROR -> builder  ran=python -m calc.simulation [repo_example]
+      - sbmltoolkit-jl       job-2026-12-01-745d: escalated@L0 UNKNOWN -> builder  ran=? [none]
+      - cleo                 job-2026-12-01-adfe: escalated@L0 UNKNOWN -> builder  ran=pytest -m 'not slow' [repo_example]
+      - biosimspace          job-2026-12-01-437d: escalated@L1 ABI_MISMATCH -> builder  ran=python demo/conversion.py [repo_example]
+      - mepognn              job-2026-12-01-158f: failed@L0 UNKNOWN -> builder  ran=python model/Main.py [repo_example]
+      - on-growth-and-form   job-2026-12-01-6306: escalated@L0 UNKNOWN -> builder  ran=python docs/make_banner.py [repo_example]
+      - nanodna-nanorobot-simulation job-2026-12-01-53a3: failed@L2 MISSING_DATA_FILE -> annotation  ran=pytest [repo_example]
+      - momentclosure-jl     job-2026-12-01-e775: failed@L0 UNKNOWN -> builder  ran=? [none]
+      - py-mcmd              job-2026-12-01-4130: verified@L3  -> policy:alternate_example  ran=pytest [repo_example]
+      - fly-brain            job-2026-12-01-b338: failed@L0 MISSING_DEPENDENCY -> builder  ran=python fly_chat.py [repo_example]
+      - pymanga              job-2026-12-01-8b39: verified@L3  -> policy:alternate_example  ran=pytest [repo_example]
