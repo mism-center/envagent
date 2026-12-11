@@ -7,4 +7,10 @@ outputs/verdicts.jsonl
 outputs/jobs/
 runs/
 .claude
+# Cross-job memory is cluster state (lives on the work claim), not source.
+outputs/memory/
+# Office lock files
+~$*
 
+# stray CI/Airflow logs dropped in the working tree (7cebac8 committed one by accident)
+logs_*.txt

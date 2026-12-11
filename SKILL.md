@@ -87,7 +87,8 @@ a shell inside a running container, the answer is a rung, not a shell.
 Cluster setup is an operator's job, done once, from `deploy/envbuild.yaml` plus
 two Secrets (`envbuild-registry-auth`, `envbuild-llm`). If preflight reports a
 missing RBAC rule, an unreachable API server or a missing claim, say so and write
-an `error` verdict — do not try to work around it.
+an `error` verdict — do not try to work around it. `error` is for the substrate
+only; see the status table under Step 5.
 
 ### Step 1 — `init`
 
@@ -105,6 +106,22 @@ Without it the loop can still reach L1, but L2/L3 need an entry point.
 Read the printed `evidence_summary`, `base_choice`, `annotation`, and
 `draft_spec`. Note `job_id` — every later command needs it.
 
+**If `spec_source` is `memory`**, this model verified before and `draft_spec`
+*is that verified spec* (`memory.job_id` says which job; `memory.same_revision`
+whether the code changed since). Do not re-synthesize it: go straight to Step 3
+and run `envbuild attempt` on it as-is. It is still a draft — every rung runs —
+but it turns a four-attempt search into one attempt. Only if that attempt fails
+do you start repairing, from the failure it shows; `draft_from_evidence` is the
+spec `init` would have drafted without memory, for `envbuild spec --set-spec`
+if the remembered one is clearly stale (e.g. the repo now declares a different
+interpreter). `--no-memory` on `init` skips recall; `envbuild forget --model-id`
+drops a remembered spec that has gone wrong.
+
+If `annotation_findings` lists `vcs_dependency_installed`, git-sourced
+dependencies are rendered as `name @ git+url@sha` and the image gets `git`;
+treat them like any other spec entry. `vcs_dependency` (path/workspace/url
+sources) still cannot be installed: expect `UNKNOWN_DISTRIBUTION` and escalate.
+
 ### Step 2 — Synthesize the EnvSpec
 
 **Read `specs/synthesis.md` now.** Write the spec as JSON and install it:
@@ -116,13 +133,35 @@ envbuild spec --job-id "$JOB" --set-spec /tmp/spec.json
 You emit a structured object, never Dockerfile text. If the draft is already
 right, install it unchanged and say so — do not churn it to look busy.
 
-### Step 3 — Attempt
+### Step 3 — Rehearse live, then attempt
 
 ```bash
-envbuild attempt --job-id "$JOB"
+envbuild attempt --job-id "$JOB" --live     # rehearsal: scratch container, not charged
+envbuild attempt --job-id "$JOB"            # the clean build the verdict rests on
 ```
 
-Exit 0 means verified through L3. Non-zero means read the result:
+**Search with `--live`.** It runs the same steps and the same ladder inside one
+scratch container kept for the job, and re-runs only the steps a repair changed
+— a round is seconds to a few minutes instead of a full image build, and it
+costs no attempt. Loop `--live` → `patch` (Step 4) → `--live` until it reaches
+L3 or stops making progress.
+
+**Then run the clean `attempt`.** A live pass is a rehearsal, not a result: the
+container has the network on and carries everything earlier rounds installed.
+Only the clean attempt (fresh image, network-denied ladder) can be `verified`;
+the driver refuses a `verified` verdict without one. If the clean attempt fails
+where the rehearsal passed, that difference is the finding — repair it and
+attempt again (charged). If `--live` is refused or unavailable, use plain
+`attempt`; nothing else changes.
+
+Do not spend the live rounds to avoid closing: when the documented example
+cannot run for a reason no typed action fixes, close with that reason — after
+one clean `attempt` of the current spec. Every verdict, `failed` and
+`escalated` included, rests on a clean attempt; the driver refuses to close
+straight from a rehearsal.
+
+Exit 0 means L3 was reached (rehearsed, with `--live`; verified, without).
+Non-zero means read the result:
 
 - `failed_rung` — where it broke (`L0` build, `L1` image, `L2` mount, `L3` run)
 - `failed_step` — index, kind and **EnvSpec field** of the failing instruction
@@ -142,7 +181,8 @@ envbuild patch --job-id "$JOB" --action ADD_APT_PKG --arg libxml2-dev \
                --why "the apt step could not find libxml/parser.h"
 ```
 
-Then go back to Step 3. **One action per attempt** — the driver refuses a second
+Then go back to Step 3 (`--live` while searching). **One action per attempt or
+live round** — the driver refuses a second
 patch and logs the discard. The driver also enforces forbidden-triple rejection
 and best-so-far rollback; when it rejects something, that is information, not an
 obstacle to route around.
@@ -162,6 +202,27 @@ envbuild verdict --job-id "$JOB" --status error    --reason "cluster unreachable
 on the work claim.
 Budget exhaustion writes its own verdict and tears down for you. If anything
 crashes mid-run, call `verdict --status error` before you stop.
+
+**Which status.** The status is the dataset's label, so it has to mean one thing:
+
+| status | when |
+|---|---|
+| `verified` | L3 passed (the driver wrote `best.rung == L3`) |
+| `failed` | the model's example did not pass and the attempts are spent — a build that will not build, an example that outran `l3_timeout_max_s` (`TIMEOUT` at L3 **is** `failed`, not `error`), a runtime error in the model |
+| `escalated` | no typed repair applies: an unsupported toolchain, a git-sourced dependency this revision cannot install, a repo defect the loop must not paper over |
+| `error` | the **substrate** failed — only after an `INFRA_UNAVAILABLE` attempt or a driver/cluster fault. The driver refuses `error` after a non-infra attempt. |
+
+**`UNKNOWN_DISTRIBUTION`** (pip: `No matching distribution found for X (from
+versions: none)` with no network fault) means the index has no project named X.
+`init` reports where each name came from (`annotation_findings`:
+`vcs_dependency`, `undeclared_imports`). An import-name guess → `REMOVE_PKG X`
+(the rule supplies it). A git-sourced dependency the draft left out (an optional
+group; `optional_groups_skipped`) that the example imports → `ADD_PKG <name>`:
+the driver renders it as the git reference the repo declares. A path/workspace
+sibling → `escalated` with the source in the reason; do not try to
+`pip install git+…` through `ADD_PRE_INSTALL_CMD`. A declared dependency that truly does not exist → check
+the spelling against the repo's own files once, then `REMOVE_PKG` with a reason
+or `escalated`.
 
 ### Step 6 — Report
 
@@ -210,13 +271,32 @@ Read on demand, not up front:
 - **Success is the repo's example running, not the annotation's entry.**
   `init` prints `examples`, `annotation_findings` and the `command` it chose
   (with `entrypoint_source`). If L2/L3 shows the chosen example is wrong,
-  `SET_ENTRYPOINT` to a listed example — grounded or it is refused, two per
+  `SET_ENTRYPOINT` to a listed example or another annotated entry point — grounded or it is refused, two per
   job — and say why. Never invent an entry point. See `specs/success_criteria.md`.
+- **A run must show its work.** An L3 whose `l3_claim` starts with `weak` (a
+  usage banner, or exit 0 with no output and no files) cannot close `verified`;
+  the driver refuses it. Make the example print or write its result, pick
+  another documented example, or close failed/escalated saying so.
 - **The lockfile is part of the result.** After L1 the attempt result carries
   `lockfile` (what the image actually contains, hashed). Quote its `sha256` in
   the verdict reason for a `verified` job.
 - **Every job ends in a verdict.** A job that ends without one is the single
   failure mode that corrupts the dataset.
+- **Never guess a version.** Before any `PIN_PKG name==X`, run
+  `envbuild versions --job-id <id> --pkg name` (free, no attempt): it lists what
+  the index offers this job's interpreter and the newest version per interpreter.
+  A pin the index does not have is refused without charge.
+- **The resolver has already looked.** `init` resolves the draft against the
+  index before you see it: it may have moved the interpreter
+  (`interpreter_from_resolution`), added the toolchain for a package with no
+  wheel (`source_build_expected`), or dropped a name the index does not have
+  (`requirement_not_on_index`). `unresolvable_requirements` in the findings
+  means the draft is proven uninstallable: fix `pkg_specs` with `envbuild spec`
+  before the first attempt. A `spec` or `patch` that makes the requirements
+  provably unresolvable is refused without charge, with the resolver's reason.
+- **Read `error_lines` before `stderr_tail`.** The attempt result carries the
+  failure-naming lines of the *whole* log; the tail is often only pip's summary
+  ("Failed to build X") with the cause hundreds of lines above it.
 - **`ADD_PKG` on an L2 import failure requires justification.** If the missing
   module is in `evidence.local_modules`, the mount is wrong and installing a
   same-named PyPI package ships a container that runs the wrong code.

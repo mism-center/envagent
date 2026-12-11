@@ -354,3 +354,419 @@ See `pass_aks-rev4-7_report.md`. Suite: **144 checks**.
   `.github/workflows/docker-develop.yml`), no secret-shaped strings,
   `docs/` added to `.dockerignore`. Rev 4.7 items (`writable_copy` harvest, `typical_runtime` → L3 deadline) are
   unit-tested but **not yet exercised in a live pass**.
+
+
+---
+
+# Hold-out pass `aks-holdout-1` — 2026-09-29 (no code changes; findings only)
+
+20 unseen repos, one pass, no fixes between models. **1/19 verified, 0 false-verified, 44.8 % LLM fallback.**
+See `docs/pass_aks-holdout-1_report.md` for the four-way sort. Open items, by weight: H1 `infra_network` fires
+on pip's `(from versions: none)` without a network marker (7 jobs closed `error` unrepaired); H2 undeclared-import
+scan emits non-distributions (`libsbml`, vendored modules); M1 git/path-sourced deps from `[tool.uv.sources]`;
+H5/H6 renderer accepts a pkg_manager the base lacks and Poetry caret specs; H3 L3-max timeout should be
+`failed` not `error`; H4 grounding rejects CI globs and `Rscript -e`; M2–M5 compiled/second-runtime/C++/conda
+families. Also: `bench/ground_truth.yaml` gained 20 `holdout: true` entries; `bench/holdout_manifest.yaml` pins shas.
+
+---
+
+# rev 4.8 — the hold-out's harness bugs (H1–H6), before `aks-holdout-2`
+
+Fixes derived from `pass_aks-holdout-1_report.md`; every regression check uses that pass's own error text.
+Suite: **155 checks**. No rule was added for a single repo; each change parses a tool's message
+or a build file's declared structure.
+
+- **H1** `src/classify.py` — `infra_network` no longer matches pip's `(from versions: none)`; a real network
+  marker is required for `INFRA_UNAVAILABLE`. `no_matching_dist` returns the new class **`UNKNOWN_DISTRIBUTION`**
+  (routes `retry`) and uses `pkg_origin` to pick the move: undeclared-import guess → `REMOVE_PKG`;
+  git/path source → no action, escalate with the URL; declared → agent decides.
+- **M1 (lite)** `src/evidence.py` — `_parse_pyproject` reports `vcs_sources` (`[tool.uv.sources]`, Poetry git/path
+  tables) and the project `name`; `_parse_lockfile` reports per-package `sources`. `src/driver.py` `draft_spec`
+  never lock-pins a VCS-sourced name, records `pkg_origin` per spec entry (`lock` / `declared` / `annotation` /
+  `undeclared` / `vcs:<src>`) into `state.pkg_origin`, and `init` emits a `vcs_dependency` finding.
+- **H2** `src/evidence.py` `_undeclared_imports` — local = every directory name and module stem in the tree;
+  imports inside `try:` bodies or `if __name__ == "__main__":` are skipped; a module sharing a distinctive token
+  or substring with a declared/VCS distribution is taken as provided (`neuroml`←pyNeuroML,
+  `pbg_parsimony`←viva-parsimony). `MODULE_PYPI` += `libsbml→python-libsbml`, `roadrunner→libroadrunner`,
+  `ruamel→ruamel.yaml`, `pylab`/`mpl_toolkits→matplotlib`, `google→protobuf`, `OpenGL→PyOpenGL`.
+- **H3** `src/driver.py` `cmd_verdict` — `--status error` is refused after a non-infra attempt (the example that
+  outran `l3_timeout_max_s` is `failed`). `SKILL.md` gained a status table and the `UNKNOWN_DISTRIBUTION` playbook.
+- **H4** `src/examples.py` `grounded` — a glob entry (`pytest test_*.py`) is grounded when it matches a file;
+  `Rscript -e '…'` is grounded when the repo is an R package (`DESCRIPTION`).
+- **H5** `src/patch.py` — new action **`REMOVE_PKG`**; `SWITCH_INSTALLER` refuses an installer the base image
+  does not provide and names the `CHANGE_BASE_IMAGE` to make first (`_INSTALLER_BASE`).
+- **H6** `src/evidence.py` `_pep440` — Poetry `^`/`~` specs become PEP 440 ranges (`docker^7.1.0` → `>=7.1.0,<8`).
+- `src/baseselect.py` — R by file count only when R dominates (covasim: 193 .py + 1 .R had drafted a rocker base).
+- Specs: `failure_taxonomy.md` (`UNKNOWN_DISTRIBUTION`; the `(from versions: none)` note), `remediation_actions.md`
+  (`REMOVE_PKG`, installer guard), `success_criteria.md` (status semantics). Test
+  `_c_none_versions` rewritten to the property that survives (never `UNPIN_PKG`; never an outage by itself).
+- Dry run on the eight affected hold-out repos (fetched from the claim): zero PyPI guesses left for the five viva
+  repos that had them; covasim drafts `python:3.11-slim`/pip with 82 specs; c302 keeps `airspeed`, `lxml`,
+  `matplotlib`, `owmeta` (real, on PyPI). Not yet live-tested.
+
+---
+
+# Hold-out pass `aks-holdout-2` — 2026-10-01 (rev 4.8 tree as `rev4.9`; no code changes; findings only)
+
+2/19 verified (viva-tumor-tcell, **c302**), 0 false-verified, 0 `error` verdicts, 0 infra retries (pass 1: 1/19, 9 `error`,
+15 spurious retries). H1–H6 behaved as designed; the seven misfires became real classifications. Second layer, sorted in
+`pass_aks-holdout-2_report.md`: harness bugs H7 (mount repair over a code dir), H8 (Kaniko deadline kill → TIMEOUT), H11 (L1
+top_level over-probing), **H12 (installed-mode source tree shadows compiled extensions — the compiled family's blocker)**,
+H13 (frozen requirements under tests/ merged as declaration), H14 (L2 probe chosen by base not entry language), H15 (R plural
+"dependencies … are not available"; R `==` pins); mechanisms M1 VCS install, M3 Node, M5 conda names, M6 R from-source build
+time, M7 run-time egress.
+
+---
+
+# rev 4.9 — hold-out 2's second layer (H7, H8, H11–H15), before `aks-holdout-3`
+
+From `pass_aks-holdout-2_report.md`; regression checks use that pass's error text. Suite: **164 checks**, pyflakes clean.
+
+- **H12** `src/envspec.py` — installed mode sets `ENV PYTHONSAFEPATH=1` (pip/conda/mamba): the installed package is
+  what runs, the copy at `code_path` is data. A sibling-module import from a script now surfaces as
+  `IMPORT_PATH_ERROR` → `FIX_MOUNT_CONTRACT extra_path=…` (typed) instead of silently importing uncompiled source.
+- **H7** `src/evidence.py` `source_tops`; `src/classify.py` `mount_denied` proposes `writable_copy=true` when the
+  write target's top-level dir holds source; `state.source_tops` → `classify(source_tops=)`.
+- **H8** `src/driver.py` — `build_deadline` rule: a failed build with `duration >= build_timeout_s - 5` and no
+  classification is `TIMEOUT` at L0.
+- **H11** `src/ladder.py` `_L1_PROBE` — a distribution passes if its canonical module (name-derived or alias) imports;
+  all `top_level.txt` names are tried only without a canonical candidate; one line reported per failing dist.
+- **H13** `src/evidence.py` — declaration precedence: pyproject/setup.py; root `requirements*.txt` only when they
+  declare nothing; files under `tests/`/`ci/`/`docs/` or named `*frozen*`/`*freeze*`/`*lock*` are listed in
+  `python.ignored_requirements` and never merged.
+- **H14** `src/ladder.py` `run_l2` — probe chosen by the entry's suffix (`.R`/`.r` → R, else python; bare → by
+  `pkg_manager`).
+- **H15** `src/classify.py` `r_dependencies` (plural) → one `ADD_PKG` naming all; `src/patch.py` `ADD_PKG` accepts a
+  space-separated family of bare names; `PIN_PKG` refused for R specs; `src/evidence.py` DESCRIPTION `LinkingTo`
+  counted as declared.
+- Specs: `failure_taxonomy.md` (build-deadline `TIMEOUT`), `remediation_actions.md` (`ADD_PKG` family, R `PIN_PKG`),
+  `success_criteria.md` (installed mode and the source tree; mount repairs never cover source).
+- Dry run on the cached hold-out sources: covasim 27 specs (was 82; `tests/requirements_frozen.txt` ignored),
+  `PYTHONSAFEPATH` rendered for the seven installed-mode repos, `demo` in viva-simbio's `source_tops`.
+  Not yet live-tested. Not addressed (design items): M1 VCS install, M3 Node, M5 conda names, M6 R binaries, M7 egress.
+
+---
+
+# Hold-out pass `aks-holdout-3` — 2026-10-02 (rev 4.9 tree as `rev4.10`; no code changes; findings only)
+
+**6/19 verified** (viva-tumor-tcell, viva-simbio, viva-amici, covasim, starsim, viva-yalla†), 0 false-verified, 1 `error`
+(real API outage), 1 infra retry (real ErrImagePull), LLM fallback 35.6 % (was 45.7 %). H7/H8/H11/H13/H15 each moved the
+model they targeted; epidemics builds and passes L1 for the first time. Two harness bugs remain, sorted in
+`pass_aks-holdout-3_report.md`: **H16** a command with no script token (`pytest`, `Rscript -e`, `make test`, `julia -e`)
+is reported as "annotation declares no entry point" at L2 — c302 regressed on it, epidemics/covid-sim/catalyst-jl stopped
+on it; **H12b** installed mode kept `extra_path=['/model']` → `PYTHONPATH=/model` defeats `PYTHONSAFEPATH` (viva-cpm,
+viva-biofilm). † viva-yalla and starsim verified on an agent-grounded alternate example (README demo calls macOS `open`;
+no README command) — flagged for a human policy call; proposed ground-truth field `alternate_example_ok`.
+
+---
+
+# rev 4.10 — H16 and H12b (from `aks-holdout-3`), before `aks-holdout-4`
+
+Suite: **168 checks**, pyflakes clean. Not yet live-tested.
+
+- **H16** `src/ladder.py` `climb` — an entry with no script token but a non-empty command (`pytest`, `Rscript -e`,
+  `make test`, `julia -e`) no longer fails L2 as "annotation declares no entry point"; L2 is recorded
+  `notes.l2_claim = not probeable` and L3 runs the command. Only an empty command is `ENTRYPOINT_MISSING`.
+- **H12b** `src/envspec.py` renderer filters `extra_path` entries at/under `code_path` in installed mode;
+  `src/patch.py` `SWITCH_INSTALL_MODE installed` drops them (noted in the result); `src/driver.py` `draft_spec` does not
+  seed `extra_path` from local modules when the draft is `installed`. Test `_d_draft_spec_mount` updated to the new
+  contract (the `installed_mode` fixture drafts `installed`).
+- `specs/success_criteria.md` — both contracts written down.
+
+---
+
+# Hold-out pass `aks-holdout-4` — 2026-10-05 (rev 4.10 tree as `rev4.11`) and rev 4.11
+
+**4/19 verified** (tumor-tcell, simbio, amici, covasim — identical chains to pass 3), 0 false-verified, LLM fallback 38.3 %.
+H16 and H12b both did their job (every bare command reached L3; no shadowing at L1/L2); the number fell from 6 because
+pass 3's two alternate-example verifications did not repeat — viva-yalla's pass-3 output came from the README demo's run,
+not the command credited; starsim's depends on install mode. **Stable hold-out rate: 4/19 across two passes.**
+Full sort in `pass_aks-holdout-4_report.md`.
+
+**rev 4.11** (173 checks, pyflakes clean, not live-tested):
+- **H17** `src/k8s.py` `wait_terminated` returns `ENVBUILD_EXIT: container exited N (reason)`; `src/verifier.py` substitutes it
+  when the log is empty (c302's L3 row had exit None and no text).
+- **H18** `src/envspec.py` R install step checks `installed.packages()` and fails the build naming missing packages
+  (`ENVBUILD_R_NOT_INSTALLED`) — `install.packages()` exits 0 on failure (epidemics).
+- **H12c** `src/ladder.py` `run_l3`: installed-mode `pytest` gets `PYTEST_ADDOPTS=--import-mode=importlib -p no:cacheprovider
+  --rootdir=<code_path> --basetemp=<output_path>/.pytest_tmp` (viva-biofilm, starsim).
+- **H19** `src/verifier.py` `quote_cmd` falls back to whitespace split on an unbalanced quote; `src/examples.py` `is_command`
+  rejects such lines (catalyst-jl init crash).
+- **R2** `src/classify.py` `UPSTREAM_BROKEN_IMPORT` — `tesbml` → `PIN_PKG tellurium<2.2.11` (cpm, biosimulators_tellurium).
+- Test `_render_kaniko_portable` heredoc assertion narrowed (the R marker string contains "ENVBUILD").
+
+---
+
+# `aks-holdout-5` aborted — 2026-10-06 — agent runtime drift, not a model result
+
+All 20 Jobs on `rev4.12` (= rev 4.11 tree, verified) failed within ~2 min, before `init`: `Error: Unknown provider
+"azure-openai-responses"`. `harness/Dockerfile` installed `@earendil-works/pi-coding-agent` **unpinned**; the Oct 6 build
+pulled **pi 1.0.4** (every earlier image: 0.99.0), and pi 1.0 renamed the provider id to `azure` (`gpt-5.6-luna` is listed
+under it). No attempt or verdict rows were written; the 20 Jobs were deleted. The per-file hash probe covers
+`/opt/skills/envbuild` only and could not have caught this.
+
+Fixes (tree, rev 4.11 + harness):
+- `harness/Dockerfile` — `ARG PI_VERSION=1.0.4`; install pinned. Bump deliberately.
+- `harness/entrypoint.sh` — provider id resolved by asking the installed pi (`--list-models` lists `azure` → use it, else
+  `azure-openai-responses`); exports `AI_RUNTIME_VERSION`.
+- `src/driver.py` `run_provenance` — new field `run.agent_runtime` on every row, so a pass report can state the agent
+  version the way it states the image digest.
+
+Caveat for the next pass: pi 1.0.4 is a **different agent runtime** from the one every previous pass used. `aks-holdout-5`
+on it is measured against passes 1–4 with that change in the open; if results shift in ways the four code fixes do not
+explain, the runtime is the first suspect.
+
+---
+
+# Hold-out pass `aks-holdout-5` — 2026-10-06 (rev 4.11 tree + harness as `rev4.13`, pi 1.0.4) and rev 4.12 tree
+
+**4/19 verified** (tumor-tcell, simbio, amici, covasim — third pass with the same four), 0 false-verified, 0 `error`,
+LLM fallback 40.3 %; viva-yalla verified on `pytest` only → reported separately. H18 took epidemics to L3 for the first time;
+H12c took viva-biofilm to its study (plotly/kaleido needs Chrome: new M8); H19 held. **R2 disproved**: `tellurium<2.2.11`
+installed and still imports `tesbml`. Full sort in `pass_aks-holdout-5_report.md`.
+
+**rev 4.12 tree** (175 checks, pyflakes clean, not live-tested):
+- **H20** `src/driver.py` `entry_tier()` + verdict `entrypoint_tier`; `scripts/score.py` reports `verified_tests` outside
+  build success (attribution `policy:alternate_example`), honours `alternate_example_ok` in ground truth. Passes 3–5 re-scored.
+- **H12d** `src/ladder.py` `run_l3`: under `writable_copy`, `extra_path` entries under `code_path` move into the copy.
+- **R2** `src/classify.py` `UPSTREAM_BROKEN_IMPORT["tesbml"]` → `UNSUPPORTED_TOOLCHAIN`/`ESCALATE` with the evidence; the pin is gone.
+- `specs/success_criteria.md` — "A test suite is not the example".
+- Open: H22 (`venv`/`source` lines accepted as entries), R3 (legacy-sdist metadata failure), H23 (Julia runs the R L1 probe).
+
+---
+
+# rev 4.13 — the sprint before `aks-holdout-6` (2026-10-07; not live-tested)
+
+Decisions: scope = M1 + M6 + cross-job memory, single-repo reruns only until done; alternate-example policy = a shipped
+demo counts, a test suite never does. Pre-registered expectation for pass 6: **8–10/19**. Suite **184 checks**, pyflakes clean.
+
+- **M1** `src/driver.py` `git_direct_ref()`: git sources → `name @ git+url@<sha>` (sha from uv/poetry lock, incl. uv's
+  `?branch=…#sha` form; lock overrides pyproject's branch); `vcs_installed`/`vcs_unpinned`, finding
+  `vcs_dependency_installed`; `src/envspec.py` adds `git` to apt when a direct ref is present; `src/classify.py`
+  `git_fetch_failed` → `UNKNOWN_DISTRIBUTION` naming the ref; toolchain-name filter exempts PEP 508 direct refs;
+  `src/evidence.py` carries `rev/tag/branch` on pyproject git sources. Dry-run: membrane-actin gets 3 sha-pinned refs,
+  mgen 1 branch ref (unpinned).
+- **M6** `src/envspec.py` `r_repos()`: rocker/r-ver bases install from P3M binaries (jammy/noble/focal by R minor) with
+  source CRAN fallback and the `HTTPUserAgent` P3M needs; `src/driver.py` `build_timeout_s(cfg, spec)` per manager
+  (`build_timeout_<mgr>_s`, else renv/pkg ×3, conda/mamba ×2); `config.ini` `build_timeout_renv_s = 1800`;
+  the deadline rules follow it.
+- **Cross-job memory** `src/memory.py` (`remember` on `verified` only, `recall` at `init`, `forget`); `init` drafts from
+  the remembered spec (`spec_source: memory`, `memory.{job_id,run_id,same_revision,charged_attempts_then}`,
+  `draft_from_evidence` kept), `--no-memory`, `envbuild forget`; rows/verdicts carry `spec_source`, `memory_job_id`;
+  scorer reports `success_from_memory`. SKILL.md Step 1 tells the agent to run a memory draft as-is first.
+- **H22** `src/examples.py` `is_command` rejects environment-setup lines (`venv`, `source …activate`, `pip install`,
+  `conda create`, `cd`, `export`, `git clone`).
+- **R3** `src/classify.py` `legacy_sdist`: pip `metadata-generation-failed` + inner ModuleNotFoundError →
+  `DEP_RESOLUTION_CONFLICT` / `CHANGE_INTERPRETER_VERSION` one rung down (ESCALATE at the floor); `python_version`
+  added to the classifier context from the base tag.
+- **epidemics** `src/classify.py` `toolchain_readonly`: "can't create X.o: Read-only file system" → `writable_copy`.
+- **H20 scorer** aligned with the decision: `verified_tests` never counts; `verified_alternate` counts and is flagged
+  until `alternate_example_ok` confirms it (set true for viva-yalla, starsim). Pass 3 re-scores to 5/19.
+- `bench/ground_truth.yaml` — `alternate_example_ok`, `policy_note`, `design_item` fields. Specs updated.
+- Open: H23 (Julia runs the R L1 probe; cosmetic). Needs a build as **`rev4.14`** and a pi smoke before launch.
+
+---
+
+# rev 4.14 — rerun-6's layer + build-pod resources (2026-10-08; 191 checks, pyflakes clean, not live-tested)
+
+Image `rev4.14` (= rev 4.13 tree) ran six single-repo reruns (`rerun_aks-rerun-6_report.md`): M1, M6, R3 and
+`toolchain_readonly` each moved their target one layer; viva-mgen verified (tests tier). The new layer:
+
+- **H26** `src/driver.py` `runner_deps()` + `is_test_runner()`: the entry's runner (`pytest`; `testthat` + DESCRIPTION
+  Suggests) is added to `pkg_specs` at `init` (finding `runner_dependency_added`). c302's installed image had
+  `ENTRYPOINT ["pytest"]` and no pytest → StartError 128. `src/evidence.py` parses `Suggests` (`r.suggests`).
+- **H24** `src/ladder.py` `_L1_PROBE`: distributions with no top-level module are skipped (starsim: intel-cmplr-lib-rt, mkl).
+- **H25** `envbuild patch --classified-by agent` accepted (alias of `llm`).
+- **H27** `src/evidence.py` `_HEAVY_GROUP`: optional groups named `sim|gpu|all|mpi|docs|…` are left out of the draft and
+  reported as `optional_groups_skipped` (membrane-actin spent 3 attempts compiling pymem3dg/readdy for a demo that skips them).
+- **Policy** `choose_entry` prefers a script example over a test runner; `entry_tier` uses `is_test_runner`.
+  `bench/ground_truth.yaml` viva-mgen example → `python workspace/studies/fig2-growth/sims/run.py`.
+- **Build pod resources** `src/builder.py` `BUILD_RESOURCES` + `resources_from_config()`; `config.ini [builder]`
+  `request_cpu|memory|ephemeral`, `limit_cpu|memory|ephemeral` (defaults 1 / 2Gi / 8Gi, 4 / 8Gi / 32Gi); Kaniko
+  `--kaniko-dir` on the work claim. A namespace LimitRange defaulting to 250m/256Mi/256Mi-ephemeral kills Kaniko at the
+  first layer. **Known limit:** Kaniko extracts the image into its own root filesystem, which counts as ephemeral storage
+  and cannot be redirected to a volume; a namespace with a 9 Gi ephemeral quota (~700 Mi free) cannot run it at any
+  setting. The structural fix is a volume-backed builder (BuildKit rootless, state on the work PVC) behind the existing
+  `Builder` protocol — scoped as the next design item after `aks-holdout-6`.
+
+# rev 4.15 — pre-pass dry run on the pinned hold-out sources (2026-11-11; 198 checks, pyflakes clean, not live-tested)
+
+Before spending `aks-holdout-6`, `envbuild init --no-memory` was run locally over 18 of the 20 hold-out repos at their
+pinned shas (viva-munk skipped for size; `viva-yalla` no longer exists on GitHub — the checkout on `irods-pvc` is the
+only copy). The rev 4.14 chooser edit ("prefer a script over a test runner") had been checked on viva-mgen only; on the
+real sources it chose a non-example on five repos, one of which would have scored as a success.
+
+- **H28 (would have been a false-verified)** starsim drafted `julia:1.10` (one `.jl` under `docs/` among 111 `.py`) with
+  the command `python3 -m build` taken from the PyPI release workflow — exit 0 in any image, headline tier, ground-truth
+  example null → counted. `src/baseselect.py`: Julia by file count only when it dominates (Project.toml still decides).
+  `src/examples.py` `_runs_repo_code()`: a CI step is an example only if it is a test run or runs a file/module that
+  exists in the repo. `python3 -m pytest` is now recognised as a test runner (`_TESTS_CMD`, `_TEST_RUNNER`).
+- **H29** `src/examples.py` `auto_choosable()` + `src/driver.py` `choose_entry`: `init` picks over the test suite only
+  what the authors present — the root README or a script under `examples/ demo/ tutorials/`. `scripts/` (viva-mgen:
+  `extract_constant_provenance.py`), nested READMEs (covasim `data/README.md`: a web scraper; covid-sim
+  `Rscripts/PlotRuns.R`) and CI steps stay listed for the agent but are never chosen automatically. Order: presented
+  smoke script → presented `full` script → test suite → anything.
+- **H29** README parsing reads 4-space indented code beside fenced blocks (viva-mgen's study run and c302's
+  `python c302/c302_Pharyngeal.py B` were invisible); `python -m venv`, `uv venv`, `maturin` lines are install steps
+  (viva-cpm's entry was `python -m venv .venv && source .venv/bin/activate`).
+- **H29** layout ranking: the repo's dominant language, then `simple|minimal|quick|hello|basic|demo|example` names, then
+  depth and length (covasim: `examples/simple.py`, was `t05_change_beta_sinusoid.py`).
+- **O2** `src/ladder.py` `usage_only()`: exit 0 with no outputs and a first-line `usage:` banner records
+  `l3_claim = "weak: ..."` on the attempt row; `scripts/score.py` reports `verified_weak` and does not count it.
+  The verdict status is unchanged (one observation — no rule yet).
+- **O5** `deploy/agent-job.yaml`: the agent container declares `resources` (500m/1Gi/2Gi → 2/4Gi/8Gi).
+- Linux-only suite failures fixed (the suite had only been run on Windows): structural candidates normalise `\`
+  explicitly; the suite's PEP 723 header declares `pip` and `setuptools` for the H11 probe check.
+
+Dry-run result after the fixes: the drafted entry equals the ground-truth example on every repo that has one, except
+viva-biofilm (README study run chosen; ground truth still says `pytest -q`).
+
+**Consequence for the pre-registration.** starsim, epidemics, epimodel and biosimulators_tellurium document no runnable
+script — only a test suite — so under the 7 Oct policy their best possible outcome is `verified_tests`, not a success.
+The honest ceiling for pass 6 is the four stable repos + viva-mgen + viva-membrane-actin + c302 + covasim-class repeats,
+i.e. about 6–7/19, not 8–10. Raising it needs a new mechanism (README code blocks / R vignettes as the example), which
+is a policy decision.
+
+# rev 4.16 — the first `aks-holdout-6` launch is void (2026-11-11; 198 checks)
+
+`aks-holdout-6` on `rev4.15@sha256:e1441cd0…` ran all 20 Jobs in 28 minutes: **0/19, 38 attempt rows, every one
+`UNKNOWN` at L0**, 19 `escalated` + 1 `failed`, 0 false-verified. Kaniko exited before step 1 on every build:
+`Error: unlinkat //kaniko/.docker/config.json: read-only file system`. The rows stay on the claim under that run id as
+the record of a harness defect; they measure nothing about the models. The re-run is `aks-holdout-6b`.
+
+- **Cause** `--kaniko-dir` (rev 4.14, never in an image until rev4.15): Kaniko copies `/kaniko` to the new directory
+  and deletes the original, where the registry Secret is mounted read-only. Removed from `src/builder.py`; it would
+  also have copied the push credential onto the shared work claim.
+- **`infra_builder_usage`** (`src/classify.py`): a Kaniko usage banner is `INFRA_UNAVAILABLE` — uncharged, not
+  repairable by a spec change, and never a model verdict.
+- **Gate gap.** The pre-launch gate hashed files and listed models but never built anything. It now includes a canary:
+  one full Job on a tuning-corpus model (`bench:mbmm`, run id `gate-<tag>`) must reach `verified` before a pass starts.
+- Before the launch, `records/memory/bench_viva-mgen.json` (rerun-6, command `pytest`) was moved to
+  `records/memory-archive/` so viva-mgen is measured by search like the other nineteen.
+
+# rev 4.17 — hold-out pass `aks-holdout-6b` and what it exposed (2026-11-11; 200 checks)
+
+`aks-holdout-6b` on `rev4.16`: **4/19 = 21.1 %**, 1 `verified_tests`, **0 false-verified** (pre-registered 6–7/19).
+First scored 3/17 with two void trials (c302, biosimulators_tellurium: checkouts damaged on `irods-pvc`); both were
+re-run on 12 Nov from the new claim, and c302 verified on its README example for the first time. Report: `pass_aks-holdout-6b_report.md`. The count fell from 4/19 because rev 4.14 (M1)
+follows the git source seven viva repos declare for `vivarium-workbench`, and that source — `main` and the locked
+commits alike — is not pip-installable (its own dependencies are git-sourced; one commit needs an npm bundle).
+Passes 4–5 had installed the same-named PyPI package instead.
+viva-mgen verified on its documented study run for the first time.
+
+Harness fixes made after the pass (not in an image yet; next tag `rev4.17`):
+
+- **Token lifetime** (`src/k8s.py`): the in-cluster ServiceAccount token is re-read on every API call. It was read
+  once per process; viva-munk's 2400 s L3 wait outlived it, the API answered 401 and the verdict was `error`.
+- **`StartError` carries its cause** (`src/k8s.py`): the kubelet's `terminated.message` is appended to
+  `ENVBUILD_EXIT`. covid-sim spent three attempts on "no output was captured".
+- **H30, repo binding** (`src/driver.py`): `init` refuses a `--repo` that is not the Job's `MODEL_REPO`. In the voided
+  first launch the tellurium checkout was missing and the agent built another model's directory under
+  `bench:biosimulators_tellurium`. In 6b it stopped instead — the same model, a different choice; this is not a
+  decision to leave to judgement.
+- **Void trials** (`scripts/score.py`): a verdict whose `code_revision` differs from the ground truth's `sha` is not a
+  trial. c302 `verified` on a checkout that had lost `.git` and its package.
+- **Benchmark claim** (`deploy/envbuild.yaml`, `scripts/load_bench_models.sh`): hold-out and corpus checkouts moved
+  to a dedicated `envbuild-bench-models` claim, loaded at the manifest shas with a sha256 list per checkout. The
+  platform's `irods-pvc` lost two of them in an infra reset.
+- **Gate**: source integrity — every hold-out checkout's `git rev-parse HEAD` equals the manifest sha and the tree is
+  clean, before the canary.
+
+- **M7, transitive git sources** (`src/driver.py` `transitive_git_sources`, `src/evidence.py` lock graph; 201 checks):
+  the git sources a git dependency itself needs are appended to the draft as direct references. Read from the
+  model's lockfile first (every git package reachable from a direct git dependency, at the locked sha), else from the
+  dependency's own `pyproject.toml` at its ref (`[tool.uv.sources]` entries it lists in `project.dependencies`,
+  recursively, GitHub raw only, at most 24 fetches). This is what `uv` does and pip does not. `pkg_origin` records
+  `git:<ref> (needed by <parent>)`; a branch ref is listed under `vcs_unpinned`. `init` now makes outbound requests
+  to GitHub for repos with git dependencies and no lockfile; a failed fetch adds nothing.
+
+**After `aks-rerun-7`** (12 Nov, rev4.17 image, seven single-repo reruns; `rerun_aks-rerun-7_report.md`): M7 confirmed
+live — all seven install `vivarium-workbench` with its git dependencies; viva-cpm verified for the first time. Tree
+changes (203 checks, not in an image; next tag `rev4.18`):
+
+- **Rule `no_npm`** (`src/classify.py`), L0 only: `npm not found` from a build hook → `ADD_APT_PKG nodejs npm`
+  (viva-simbio, viva-membrane-actin). Declines at L3.
+- **Rule `no_compiler`** also matches rustc's "linker cc not found" message (viva-cpm, viva-biofilm).
+- **`ADD_PKG` honours a declared git source** (`src/driver.py` `declared_source_arg`, state `vcs_deps`;
+  `src/patch.py` no longer splits a direct reference on spaces): viva-membrane-actin's demo imports `pbg_mem3dg`,
+  declared from git in an optional group.
+- **A rule handler may return nothing** to decline; the table moves on.
+- Ground truth: viva-cpm's example is `python demos/run_cc3d_demos.py` (was empty).
+
+**rev 4.18 (13 Nov), after a critical review of six flat passes.** The loop was paying attempts for facts the repo
+states and for guesses the index could have refused. 206 checks.
+
+- **Draft honours `requires-python`** (`src/baseselect.py`): the project's constraint outranks a CI matrix and the
+  3.11 default; a floor the default violates selects the oldest interpreter that satisfies it. viva-cpm (stale
+  templated CI says 3.11, pyproject says `>=3.12`) and viva-biofilm each lost an attempt to it.
+- **Draft adds `build-essential`** when the project itself builds native code (maturin / ext_modules / .pyx).
+- **L3 runs in a writable copy by default** (`draft_spec`): seven repos each spent one attempt on `Read-only file
+  system`. The models claim stays read-only; the copy is per-pod.
+- **Index check** (`src/driver.py` `index_versions`, `envbuild versions`): a `==` pin the index does not offer the
+  job's interpreter is refused before a build, uncharged, with the versions that exist. Unknown index → no opinion.
+- **`error_lines`** (`src/logs.py` `key_lines`): the attempt result carries the failure-naming lines of the whole log.
+- **Scorer** prints successes over in-scope trials; `scope: 'policy:<why>'` in the ground truth marks the nine
+  hold-out repos that cannot succeed under current policy (my classification; a policy change is a one-line edit).
+
+These change what an attempt costs, so attempt counts are not comparable with passes 1–6.
+
+**rev 4.19 (13 Nov), three policy decisions by the user** (208 checks; not in an image):
+
+- **README code blocks and R vignettes are examples** (`src/examples.py`): a root README with python blocks yields one
+  fixed command that runs those blocks, in order, read from the mounted repo; each `vignettes/*.Rmd` yields
+  `knitr::purl` + `source`. Both are `headline`, chosen over the test suite and never over a documented script.
+  A vignette entry adds `knitr` and the package's Suggests. starsim, epidemics and epimodel now get a real entry.
+- **Chrome** (`kaleido_chrome` rule): `Kaleido requires Google Chrome` → `ADD_APT_PKG chromium`.
+- **Node** (`no_npm` at every rung; new action `NPM_INSTALL_DIR`): a package that would `npm install` its bridge on
+  first run gets that done at build time. The action can only run `npm install` in a validated absolute path.
+- Ground truth: five repos are in scope again (14 of 19); viva-biofilm's example is its README study run, not `pytest`.
+
+Observed, not yet acted on (one observation each, or a design decision): `compile_failed` proposes `PIN_PKG` with no
+version and the model invents one (viva-amici `1.6.2`, viva-simbio `0.0.66`); R `Remotes:`; `cannot import name` from a lock-pinned package → unpin to the
+declared range; extras-only git dependencies in the draft; README `make test` with no Makefile; apt on a non-root
+micromamba base; the non-Julia L1 probe on a Julia base (O10 now changes the control's verdict); H24 not effective
+live for `mkl` / `intel-cmplr-lib-rt`; `gitpython` needs the `git` binary; R `dyn.load` missing soname falls to the
+model (`libglpk.so.40` → `libglpk40`).
+
+# Noise run `aks-noise-8` — 2026-11-13, and rev 4.20 — a maintenance script is not an example
+
+Three memory-off repetitions of nine repos on rev4.18: **21/27 succeed**; six repos identical across all three
+trials; viva-amici and viva-simbio verify for the first time. Report: `docs/noise_aks-noise-8_report.md`.
+
+The run produced the first builder claims of success that are not successes: two `verified` verdicts on
+`scripts/lint-workspace.py` and `scripts/check-no-local-paths.sh`, reached by `SET_ENTRYPOINT` and counted by the
+scorer. Changes (208 checks; none of this is in an image yet, next tag `rev4.20` — rev4.19 was never built):
+
+- `src/examples.py` `helper_reason`; `src/driver.py` refuses `SET_ENTRYPOINT` to a helper (uncharged) and
+  `entry_tier` gains `helper`; `scripts/score.py` reports `verified on a maintenance script (not counted)` and
+  recomputes the tier for older rows.
+- `src/driver.py` `follows_through`: an `ADD_APT_PKG` after a broken build is applied to the regressed spec instead
+  of the rolled-back one (viva-membrane-actin, 3/3 trials lost to the rollback).
+- `src/classify.py` `no_compiler`: CMake's `CMAKE_CXX_COMPILER not set` / `No CMAKE_C_COMPILER could be found`.
+
+Open from this run: viva-simbio's lock pins a `pbg-emitters` commit upstream has deleted; output harvesting can
+credit an attempt with an earlier attempt's files; viva-yalla's README demo calls macOS `open`.
+
+# Pass `aks-holdout-7` (rev 4.20) and rev 5 — resolve before building, search live, verify clean (2026-11-23)
+
+Pass 7: **10/19 verified (10/15 in scope), 0 false-verified** (pass 6b: 4/19). Report:
+`docs/pass_aks-holdout-7_report.md`. The hold-out is tuned-on; generalisation is measured on the pre-registered
+fresh set (`bench/fresh_manifest.yaml`, `bench/fresh_ground_truth.yaml`, 20 repos, 11 in scope).
+
+rev 5 (branch `resolve-explore`):
+
+- `src/resolve.py` — `uv pip compile --no-build` before any build: draft moves to an interpreter the requirements
+  resolve on, adds the toolchain for a wheel-less requirement, drops a name with no release; `spec`/`patch` refuse a
+  provably unresolvable change, uncharged.
+- `src/live.py`, `attempt --live` — search in one long-lived scratch container of the base image, re-running only
+  changed steps; uncharged, never a verdict. No `pods/exec` (files on the work claim), no token, no secret mounted,
+  source read-only, run-time contract mounted where a verification pod mounts it, build steps through the image's
+  SHELL (`registry.image_shell`). `verdict_refusal`: every close, positive or negative, rests on a clean attempt.
+- `classify.py` `cannot_import_name`: a missing name in the repo's own package is never a pin of it.
+- verdict field `live_rounds`; scorer reports builds, wall clock and live rounds per success; symbolic ground-truth
+  examples (`README_PY`, `vignette:`) expand to the harness's command.
+- runner: per-model cap is the Job's `activeDeadlineSeconds`; network loss waited out; run-id hash in Job names;
+  `.gitattributes` forces LF.
+
+Smoke `smoke-rev5.1`: viva-amici verified in 1 image build + 2 live rounds (was 4–5 builds), covasim in 1 build.
+

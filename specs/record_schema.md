@@ -82,6 +82,11 @@ Notes on the load-bearing fields:
   or `none`. Success is defined against the repo's example
   (`specs/success_criteria.md`), so this is what `verified` refers to.
 - **`l3_timeout_s`** — the allowance the example run was given.
+- **`l3_claim`** — which L3 was proved on a clean run: wrote to `output_path`, stdout only, or
+  `weak: ...` when the command exited 0 having printed only a usage banner (an argument-less CLI),
+  or nothing at all with no output files (an export that defines `main()` and never calls it).
+  A `weak` claim is not a success: `verdict --status verified` is refused on it, and
+  `scripts/score.py` reports older rows as `verified_weak`.
 - **verdict `annotation_corrections[]`** — `{field, was, now, evidence,
   applied_by, outcome}` for every change the builder made to the annotation's
   reading of the repo; `outcome` ∈ `verified | helped | rejected | unverified`
@@ -134,11 +139,17 @@ Notes on the load-bearing fields:
   "charged_attempts": 2,
   "search_seconds": 412.5,
   "l3_seconds": 829.3,
+  "live_rounds": 6,
   "run": {"run_id": "…", "…": "…"}
 }
 ```
 
 `status` ∈ `verified | failed | escalated | budget_exhausted | error`.
+
+`live_rounds` counts `attempt --live` rehearsals in the job's scratch
+container. They are not attempts: no image, not charged, never a verdict, and
+their rows go to `jobs/<job>/live.jsonl`, not `attempts.jsonl`. Absent on rows
+written before rev 5.
 
 **The approval unit is the triple `(image_digest, lockfile_sha256,
 code_revision)`.** The digest names the bytes; the lockfile says what they
@@ -148,6 +159,11 @@ not the build — which is exactly what makes `envbuild reverify` cheap: replay
 L2–L3 against the existing image, skip L0 and L1 entirely. `attempts` counts
 `search_seconds` is `duration_s` net of infra time and of `l3_seconds` (time the
 example itself ran at L3) — the number the wall-clock budget actually saw.
+**`spec_source`** (attempt rows and verdicts) — `evidence` (drafted from the repo scan), `memory`
+(attempt 1 started from a prior verified spec for this model; verdicts carry **`memory_job_id`**),
+`search` (every later attempt). The scorer reports successes-from-memory separately. **`annotation_corrections[]`**
+on the verdict is the finalized list (field, was, now, evidence, outcome) also written to `annotation-patch.yaml`.
+
 `attempts` counts every attempt including uncharged infra retries; `charged_attempts` is what the
 budget saw.
 

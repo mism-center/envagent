@@ -32,6 +32,11 @@ metadata:
 spec:
   backoffLimit: 0          # a retry would write a second attempt row for one job
   ttlSecondsAfterFinished: 86400
+  # The per-model cap lives HERE, enforced by the Job controller, not by a
+  # timer on whichever machine launched the pass: aks-holdout-7 lost its
+  # runner's network overnight, the laptop clock ran on, and a Job that was
+  # still running was recorded as a timeout and the pass halted.
+  activeDeadlineSeconds: __CAP__
   template:
     metadata:
       labels:
@@ -67,6 +72,12 @@ spec:
             # verify and live pods the agent creates (src/k8s.py pod_scheduling).
             - name: ENVBUILD_POD_SCHEDULING
               value: '{"tolerations": [{"key": "workload", "operator": "Equal", "value": "apps", "effect": "NoSchedule"}], "nodeSelector": {"kubernetes.azure.com/agentpool": "apppool110"}}'
+            # This pod owns every pod the agent creates (src/k8s.py pod_owner):
+            # when the Job is cleaned up they go too, even after a killed driver.
+            - name: ENVBUILD_OWNER_POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: ENVBUILD_OWNER_POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
             - name: MODEL_ID
               value: "__MODEL_ID__"
             - name: MODEL_REPO
@@ -96,12 +107,19 @@ spec:
               value: "__RUN_ID__"
             - name: ENVBUILD_HARNESS_IMAGE
               value: "__AGENT_IMAGE__"
+            # "1" = this Job neither recalls a remembered spec nor starts from
+            # one: a search trial, for repeated runs of the same model. Anything
+            # else (including the unreplaced placeholder) leaves memory on.
+            - name: ENVBUILD_NO_MEMORY
+              value: "__NO_MEMORY__"
           envFrom:
             # Tuning first, credentials second. envFrom applies in order, so a
             # Secret always wins over a ConfigMap anyone with edit rights can
             # change -- a tuning knob must never be able to swap a credential.
+            # __TUNING__ is `envbuild-tuning` unless a pass names another, so two
+            # passes can run side by side on different models (fresh-2: luna vs sol).
             - configMapRef:
-                name: envbuild-tuning
+                name: __TUNING__
                 optional: true
             - secretRef:
                 name: envbuild-llm
@@ -116,6 +134,11 @@ spec:
             - name: docker-config
               mountPath: /home/node/.docker
               readOnly: true
+          # Declared, because a namespace LimitRange default (250m/256Mi) OOM-kills
+          # the agent before `init` and leaves no record at all (HANDOFF O5).
+          resources:
+            requests: {cpu: 500m, memory: 1Gi, ephemeral-storage: 2Gi}
+            limits: {cpu: "2", memory: 4Gi, ephemeral-storage: 8Gi}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
