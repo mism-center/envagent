@@ -50,6 +50,9 @@ Every push to `develop` still builds `:develop` and `:develop-<sha>`.
 
 - **Before the tag is pushed** (tests, zip, image): fix the cause and re-run
   the job. It recomputes the same version and overwrites the same image tag.
+  A re-run uses the workflow file of the merged commit, so if the fix is to
+  `release.yml` itself, land it on `develop` and open a new `develop` → `main`
+  PR with the same title instead.
 - **After the tag is pushed** (release or `:latest` step): do not re-run the
   job, because it would bump past the tag. Delete the tag
   (`git push origin :refs/tags/vX.Y.Z`) and re-run, or finish the remaining
