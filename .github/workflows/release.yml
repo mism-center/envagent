@@ -94,8 +94,11 @@ jobs:
             org.opencontainers.image.version=${{ steps.ver.outputs.version }}
             org.opencontainers.image.revision=${{ github.event.pull_request.merge_commit_sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          # Read-only cache. A `pull_request: closed` run gets a cache token with
+          # no writable scope (the PR's merge ref is gone), and buildx fails the
+          # whole build on the refused write -- that is how the first v1.0.0
+          # attempt died. docker-develop.yml (push events) keeps the cache warm.
           cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Create & push tag
         if: steps.ver.outputs.version != ''
