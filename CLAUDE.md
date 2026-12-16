@@ -35,6 +35,9 @@ Anything past `init` needs a cluster: the `envbuild` ServiceAccount from
 `deploy/envbuild.yaml`, both PVCs mounted, and a registry the cluster can push
 to. There is no docker daemon and no `kubectl` anywhere in the loop.
 
+Releases are cut by the title of the PR merged into `main` (Conventional
+Commits → semver tag, skill zip, `pi-envagent:X.Y.Z` image); see `CONTRIBUTING.md`.
+
 ## Invariants to preserve when editing
 
 These are load-bearing for downstream consumers. Breaking one silently produces a
@@ -86,6 +89,7 @@ When you change one of these, check the others:
 | an attempt/verdict field | `src/record.py` required lists, `specs/record_schema.md` |
 | the renderer's layer order | `scripts/test_envbuild.py` `renderer: fixed layer order` |
 | the Kaniko version | `config.ini` `kaniko_image` |
+| the skill file set (what ships) | `harness/Dockerfile` skill `COPY` lines, `.github/scripts/pack_skill.sh` `paths` + allowlist regex |
 | a Kubernetes API call | `src/k8s.py`, the `FakeClient` in `scripts/test_envbuild.py` |
 | an RBAC verb the code needs | `deploy/envbuild.yaml` Role, and say why in the comment |
 | a pod manifest field | `src/builder.py` or `src/verifier.py`, and the manifest assertions in the test suite |
