@@ -1,0 +1,133 @@
+# Release the envbuild skill when a PR is merged into main.
+# The PR title (Conventional Commits) picks the semver bump; see CONTRIBUTING.md.
+#
+# One version, three artifacts, nothing committed back to main:
+#   git tag    vX.Y.Z
+#   skill zip  envbuild-vX.Y.Z.zip           (GitHub release asset)
+#   image      mismplatform/pi-envagent:X.Y.Z (+ :latest once the release exists)
+#
+# Everything lives in one job because tags and releases pushed with
+# GITHUB_TOKEN do not trigger other workflows.
+name: Release
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: write
+
+# One release at a time; never cancel a release mid-push.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  IMAGE: mismplatform/pi-envagent
+
+jobs:
+  release:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      # The exact merged tree, not the tip of main: nothing is committed on top
+      # of it, so the tag, zip and image all name this one commit. Full history
+      # brings every tag along for the version computation.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+
+      # Title goes through env only: never interpolate it into the script.
+      # Emits version= (empty) for titles that trigger no release; every step
+      # below is gated on it.
+      - name: Compute version
+        id: ver
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: python3 .github/scripts/release_version.py next "$PR_TITLE"
+
+      # Same uv as harness/Dockerfile, so the suite resolves what the image does.
+      - name: Install uv
+        if: steps.ver.outputs.version != ''
+        uses: astral-sh/setup-uv@v4
+        with:
+          version: "0.5.11"
+
+      - name: Offline test suites
+        if: steps.ver.outputs.version != ''
+        run: |
+          uv run scripts/test_envbuild.py
+          python3 .github/scripts/test_release_version.py
+
+      - name: Pack skill zip
+        id: pack
+        if: steps.ver.outputs.version != ''
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: bash .github/scripts/pack_skill.sh "$VERSION" "$RUNNER_TEMP/dist"
+
+      # The image goes out BEFORE the tag: a failed build leaves nothing in git,
+      # and a re-run recomputes the same X.Y.Z and overwrites the same image tag.
+      - name: Log in to Docker Hub
+        if: steps.ver.outputs.version != ''
+        uses: docker/login-action@v3
+        with:
+          username: mismplatform
+          password: ${{ secrets.MISM_DOCKER_PUSH_TOKEN }}
+
+      - name: Set up Buildx
+        if: steps.ver.outputs.version != ''
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build & push release image
+        id: image
+        if: steps.ver.outputs.version != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: harness/Dockerfile
+          push: true
+          tags: ${{ env.IMAGE }}:${{ steps.ver.outputs.version }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.ver.outputs.version }}
+            org.opencontainers.image.revision=${{ github.event.pull_request.merge_commit_sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Create & push tag
+        if: steps.ver.outputs.version != ''
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v$VERSION" -m "Release v$VERSION"
+          git push origin "v$VERSION"
+
+      # --notes is prepended to the generated notes. The digest is the part a
+      # benchmark pass needs: passes pin @sha256, never a tag.
+      - name: Create GitHub release
+        if: steps.ver.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+          ZIP: ${{ steps.pack.outputs.zip_path }}
+        run: |
+          pi="$(sed -n 's/^ARG PI_VERSION=//p' harness/Dockerfile)"
+          notes="$(printf '%s\n\n%s\n\n%s\n' \
+            "**Skill:** \`envbuild-v$VERSION.zip\` (unzip into \`~/.claude/skills/\`)." \
+            "**Image:** \`$IMAGE:$VERSION@$DIGEST\` (pi $pi)." \
+            "Pin the digest for benchmark passes, never \`:latest\`.")"
+          gh release create "v$VERSION" "$ZIP" --verify-tag --title "v$VERSION" \
+            --generate-notes --notes "$notes"
+
+      # Move :latest only once the release exists; retag, no rebuild.
+      - name: Tag image latest
+        if: steps.ver.outputs.version != ''
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$VERSION"
