@@ -802,6 +802,49 @@ def choose_entry(ann: dict, ev: dict, findings: list[dict]) -> tuple[str, str, d
     return (entries[0] if entries else ""), ("annotation" if entries else "none"), None
 
 
+def _template(entry: dict) -> str:
+    """What the annotator wrote for an entry, blanks and all."""
+    return entry.get("command_template") or entry.get("command") or ""
+
+
+def primary_entry(ann_eps: list[dict], command: str) -> tuple[int | None, dict]:
+    """Which annotated entry `command` runs, and the value bound to each of its
+    blanks: an entry whose (filled) command is exactly `command` first, else
+    the first template `command` instantiates (`examples.bind`), else
+    `(None, {})` -- a repo example, a test suite, an unannotated command.
+    Exact first, so a generic `python <SCRIPT>` listed early cannot claim a run
+    of a later, concrete entry. The verdict carries both, so the registry marks
+    that entry verified instead of listing the filled string as a second one."""
+    eps = ann_eps or []
+    exact = [i for i, e in enumerate(eps) if command and (e.get("command") or "") == command]
+    for i in exact + [i for i in range(len(eps)) if i not in exact]:
+        b = examples_mod.bind(_template(eps[i]), command or "")
+        if b is not None:
+            return i, b
+    return None, {}
+
+
+def entry_corrections(ann_eps: list[dict], was: str | None, now: str, evidence: str) -> list[dict]:
+    """The proposal a SET_ENTRYPOINT makes against the annotation.
+
+    A run of an annotated template that only fills its blanks proposes the
+    values of the blanks that had no default --
+    `entry_points[i].arguments[END_TIME].default: null -> 10` -- and nothing
+    for a default the agent merely overrode (it was not wrong). Proposing the
+    filled string as a new `command` would throw the parameterisation away and
+    leave the annotation unrunnable as written. Anything else proposes itself
+    as the entry's command, as before."""
+    i, binds = primary_entry(ann_eps, now)
+    base = {"evidence": evidence, "applied_by": "agent", "outcome": "pending"}
+    if i is not None and examples_mod.blanks_only(_template(ann_eps[i]), now):
+        e = ann_eps[i]
+        return [{"field": f"entry_points[{i}].arguments[{h}].default",
+                 "was": a.get("default") if a else None, "now": binds[h], **base}
+                for h, a in examples_mod.hole_args(_template(e), e.get("arguments") or [])
+                if a is None or a.get("default") in (None, "")]
+    return [{"field": f"entry_points[{i or 0}].command", "was": was, "now": now, **base}]
+
+
 def cmd_init(args, cfg) -> None:
     repo = str(Path(args.repo).resolve())
     # H30: the Job names its repo in MODEL_REPO. When that checkout was missing,
@@ -1055,7 +1098,9 @@ def budget_elapsed(state) -> float:
     bounded separately by `l3_timeout_s`."""
     return (time.time() - state["started_at"]
             - float(state.get("infra_seconds") or 0.0)
-            - float(state.get("l3_seconds") or 0.0))
+            - float(state.get("l3_seconds") or 0.0)
+            # verdict-time runs of the other entries: not search either
+            - float(state.get("entry_check_seconds") or 0.0))
 
 
 def l3_timeout_s(cfg, state) -> int:
@@ -1124,6 +1169,22 @@ def _live_unavailable(cfg, state, exc: Exception) -> None:
     save_state(cfg, state)
     die(f"the live container is unavailable ({exc}). Nothing was charged. Continue with "
         f"`envbuild attempt --job-id {state['job_id']}` (a clean build), or retry --live once.", code=3)
+
+
+def classify_failure(state: dict, spec: EnvSpec, stderr: str, rung: str,
+                     exit_code: int | None, l3_timeout: int | None = None):
+    """One classifier call with the job's context, shared by `attempt` and the
+    verdict-time entry checks so a failure class means the same in both."""
+    return classify_mod.classify(stderr, rung=rung,
+                                 local_modules=state.get("local_modules") or (),
+                                 exit_code=exit_code, mount=spec.mount.to_dict(),
+                                 install_mode=spec.install_mode,
+                                 requires_python=state.get("requires_python"),
+                                 pkg_origin=state.get("pkg_origin") or {},
+                                 source_tops=state.get("source_tops") or (),
+                                 python_version=(re.search(r":(\d+\.\d+)", spec.base_image)
+                                                 or [None, None])[1],
+                                 l3_timeout_s=l3_timeout)
 
 
 def cmd_attempt(args, cfg) -> None:
@@ -1207,15 +1268,8 @@ def cmd_attempt(args, cfg) -> None:
     # ---- classify ------------------------------------------------------
     cls = None
     if not ok:
-        cls = classify_mod.classify(stderr, rung=rung_failed,
-                                    local_modules=state.get("local_modules") or (),
-                                    exit_code=exit_code, mount=spec.mount.to_dict(),
-                                    install_mode=spec.install_mode,
-                                    requires_python=state.get("requires_python"),
-                                    pkg_origin=state.get("pkg_origin") or {},
-                                    source_tops=state.get("source_tops") or (),
-                                    python_version=(re.search(r":(\d+\.\d+)", spec.base_image) or [None, None])[1],
-                                    l3_timeout_s=(lad.notes or {}).get("l3_timeout_s") if build.ok else None)
+        cls = classify_failure(state, spec, stderr, rung_failed, exit_code,
+                               (lad.notes or {}).get("l3_timeout_s") if build.ok else None)
         if (not build.ok and duration >= build_timeout_s(cfg, spec) - 5
                 and cls.failure_class == "UNKNOWN"):
             # A Kaniko pod killed at activeDeadlineSeconds leaves no deadline
@@ -1540,9 +1594,9 @@ def cmd_patch(args, cfg) -> None:
         # The entry lives in job state (L2 probe target + L3 command), not only
         # in the spec's informational `entrypoint` field.
         new_cmd = (args.arg or "").strip()
-        state.setdefault("annotation_corrections", []).append({
-            "field": "entry_points[0].command", "was": state.get("command"), "now": new_cmd,
-            "evidence": args.why or "agent", "applied_by": "agent", "outcome": "pending"})
+        state.setdefault("annotation_corrections", []).extend(entry_corrections(
+            (state.get("annotation") or {}).get("entry_points") or [],
+            state.get("command"), new_cmd, args.why or "agent"))
         state["command"] = new_cmd
         state["entry"] = ladder_mod.entry_from_command(new_cmd)
         state["entrypoint_source"] = "agent"
@@ -1678,7 +1732,120 @@ def write_annotation_patch(cfg, state, corrections: list[dict]) -> Path | None:
     return path
 
 
+def _entry_item(template: str | None, command: str | None = None, **kw) -> dict:
+    """One row of the verdict's `entry_point_results`; every key always present."""
+    item = {"template": template, "command": command, "bindings": {}, "primary": False,
+            "status": "skipped", "failed_rung": None, "failure_class": None,
+            "l3_claim": None, "reason": None, "duration_s": None}
+    item.update(kw)
+    return item
+
+
+def _run_entry(cfg, state: dict, verifier, i: int, entry: dict, left_s: float) -> dict:
+    """L2-L3 for one extra entry, against the image the verdict names. No
+    rebuild and no L1: the environment is the one that already verified; only
+    the command changes."""
+    command, template = entry.get("command") or "", _template(entry)
+    spec = EnvSpec.from_dict((state.get("best") or {}).get("spec") or state["spec"])
+    probe = ladder_mod.entry_from_command(command)
+    wd = examples_mod.derive_workdir(state["repo"],
+                                     probe.get("value") if probe.get("kind") == "file" else None)
+    if wd:
+        spec.mount = dataclasses.replace(spec.mount, workdir=f"{spec.mount.code_path}/{wd}")
+    verifier.outputs_leaf = f"outputs-e{i}"
+    item = _entry_item(template, command, bindings=examples_mod.bind(template, command) or {})
+    started = time.time()
+    try:
+        lad = ladder_mod.climb(verifier, state["best"]["image_ref"], verifier.code_ref, spec, probe, command,
+                               cfg.getint("budgets", "verify_timeout_s"), start="L2",
+                               expect_outputs=bool(entry.get("default_output_location")),
+                               l3_timeout_s=max(60, min(l3_timeout_s(cfg, {**state, "command": command}),
+                                                        int(left_s))))
+    except InfraError as exc:
+        # The substrate, not the entry: say so and move on. It never blocks the verdict.
+        item.update(reason=f"infra: {exc}"[:300], duration_s=round(time.time() - started, 2))
+        return item
+    except (RuntimeError, ValueError) as exc:
+        item.update(reason=f"verifier error: {exc}"[:300], duration_s=round(time.time() - started, 2))
+        return item
+    item.update(duration_s=round(time.time() - started, 2), l3_claim=(lad.notes or {}).get("l3_claim"))
+    if lad.failed_at is None:
+        item["status"] = "weak" if str(item["l3_claim"] or "").startswith("weak") else "verified"
+        return item
+    cls = classify_failure(state, spec, lad.stderr, lad.failed_at, lad.exit_code,
+                           (lad.notes or {}).get("l3_timeout_s"))
+    item.update(status="failed", failed_rung=lad.failed_at, failure_class=cls.failure_class,
+                reason=(cls.evidence or logs_mod.tail(lad.stderr, 300))[:300])
+    return item
+
+
+def check_entries(cfg, state: dict, status: str) -> list[dict]:
+    """Every annotated entry point, judged against the image this verdict names.
+
+    The primary -- the entry the job's command instantiates -- is what the
+    ladder already proved; it is reported, not re-run. On a `verified` close
+    every other entry gets its own L2-L3 on the same image, in annotation
+    order, within `entry_check_budget_s`. An entry that cannot run as written
+    (not a command, missing file, a blank with no default) is `skipped` with
+    the reason. Any other close runs nothing and says so.
+
+    A failed extra entry does not change the job's status: the verdict is about
+    the environment the primary proved. ponytail: no repair loop for extra
+    entries -- the spec is proven for the primary, and patching it for entry 3
+    could break entry 1. A job per entry is the upgrade if the corpus wants it.
+
+    Cached in state: a verdict written twice runs nothing twice."""
+    if state.get("entry_point_results") is not None:
+        return state["entry_point_results"]
+    eps = (state.get("annotation") or {}).get("entry_points") or []
+    cmd, last = state.get("command") or "", state.get("last") or {}
+    pi, binds = primary_entry(eps, cmd)
+    verified = status == "verified"
+    unrun = "failed" if last.get("failed_rung") else "skipped"
+    primary = _entry_item(_template(eps[pi]) if pi is not None else None, cmd or None,
+                          bindings=binds, primary=True, l3_claim=last.get("l3_claim"),
+                          status="verified" if verified else unrun,
+                          reason=None if verified else f"job closed {status}",
+                          failed_rung=None if verified else last.get("failed_rung"),
+                          failure_class=None if verified else last.get("failure_class"))
+    unusable = {f["entry"]: f"{f['code']}: {f.get('detail')}" for f in state.get("annotation_findings") or []
+                if f.get("code") in ("not_a_command", "file_missing")}
+    budget = cfg.getint("budgets", "entry_check_budget_s", fallback=1800)
+    started, verifier, results = time.time(), None, []
+    for i, e in enumerate(eps):
+        if i == pi:
+            results.append(primary)
+            continue
+        c = e.get("command") or ""
+        blanks = ", ".join(f"<{h}>" for h, _ in examples_mod.hole_args(c, []))
+        why = (f"job closed {status}" if not verified
+               else unusable.get(c)
+               or ((f"no default for {blanks}" if blanks else "placeholder argument")
+                   if examples_mod.has_placeholder(c) else None)
+               or ("entry check budget exhausted" if time.time() - started >= budget else None))
+        if why:
+            results.append(_entry_item(_template(e), reason=why))
+            continue
+        try:
+            verifier = verifier or make_verifier(cfg, state)
+            results.append(_run_entry(cfg, state, verifier, i, e, budget - (time.time() - started)))
+        except Exception as exc:              # pylint: disable=broad-exception-caught
+            # This runs inside the verdict write. An extra entry must never cost
+            # the job its verdict -- that is the one failure that corrupts the dataset.
+            results.append(_entry_item(_template(e), e.get("command"),
+                                       reason=f"entry check error: {exc}"[:300]))
+    if cmd and pi is None:
+        results.insert(0, primary)
+    state["entry_point_results"] = results
+    state["entry_check_seconds"] = round(time.time() - started, 2)
+    return results
+
+
 def _write_verdict(cfg, state, status: str, reason: str) -> dict:
+    # Before the row: on a verified close this runs the other entries, and the
+    # results are saved at once so a retried verdict does not run them again.
+    entry_results = check_entries(cfg, state, status)
+    save_state(cfg, state)
     best = state.get("best") or {}
     last = state.get("last") or {}
     row = {
@@ -1722,6 +1889,10 @@ def _write_verdict(cfg, state, status: str, reason: str) -> dict:
                                       state.get("examples"), state["spec"]["mount"]["code_path"]),
         "annotation_findings": state.get("annotation_findings") or [],
         "annotation_corrections": finalize_corrections(state),
+        # Every annotated entry point and what became of it on this image:
+        # `template` is the annotation's own text, so a consumer marks *that*
+        # entry verified instead of adding the filled string as another one.
+        "entry_point_results": entry_results,
         "spec_source": state.get("spec_source", "evidence"),
         "memory_job_id": (state.get("memory") or {}).get("job_id") if isinstance(state.get("memory"), dict) else None,
     }

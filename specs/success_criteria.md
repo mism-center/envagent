@@ -29,6 +29,7 @@ the repo (`examples.check_annotation`). Findings are deterministic and free:
 | `needs_workdir` | circadian-clock: `np.loadtxt("dat/y0.txt")` relative to the script |
 | `headline_missing` | chemotaxis: README's `paper_experiments.py` not among the entries |
 | `no_entry_points` | annotation declares none, repo has examples |
+| `pinned_argument` | mism-dev Repressilator: `<MODEL>` defaults to the record's own `BIOMD0000000012_url.xml` (the entry's `source` or `model_files.master`); write the file into the command |
 | `unsupported_tool_dependency` | hybrid-model-tb: `GAMA Platform1.8` listed as a dependency; dropped from `pkg_specs`, the honest verdict is `escalated` |
 | `not_a_package_spec` | a dependency entry that is not a package spec; dropped |
 
@@ -72,6 +73,26 @@ it. Only `verified` and `helped` corrections reach
 `jobs/<job>/annotation-patch.yaml`, a diff against `execution.yaml` for
 `biomodel-annotator` or a human to apply. **The builder never edits the
 annotation.** It produces the evidence that lets someone else do so.
+
+A `SET_ENTRYPOINT` that only fills an annotated template's blanks (the
+libroadrunner one-liner with `END_TIME=10`) proposes the value of each blank
+that had **no default** — `entry_points[i].arguments[END_TIME].default:
+null → 10` — and nothing for a default it merely overrode. Proposing the
+filled string as a new `command` would drop the parameterisation.
+
+## 2a. Every entry point gets a result
+
+The ladder proves one command. On `verdict --status verified` the driver then
+runs every *other* annotated entry point, L2–L3, on the image that verified —
+no rebuild, the same tokenless, network-denied verification pod, each with its
+own output directory and its own `expected_runtime_s` allowance, together
+bounded by `entry_check_budget_s`. An entry that cannot run as written (a
+finding, or a `<BLANK>` with no default) is `skipped` with the reason. Results
+land in the verdict's `entry_point_results[]`, keyed by the annotation's own
+`template` and carrying the `bindings`, so a consumer marks that entry
+verified rather than listing the filled string as a second entry (mism-dev
+Repressilator). A failed extra entry is recorded, classified and left alone:
+the job's status is about the primary, and no repair is attempted for it.
 
 Corrections are confined to the execution plane — entry points, workdir,
 runtime allowance, dependencies, system libraries, language version. The

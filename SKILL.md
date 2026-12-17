@@ -198,6 +198,11 @@ envbuild verdict --job-id "$JOB" --status escalated --reason "MATLAB toolchain"
 envbuild verdict --job-id "$JOB" --status error    --reason "cluster unreachable"
 ```
 
+A `verified` close first runs every other annotated entry point on the verified
+image and records each in `entry_point_results` (no rebuild, no repair; a failed
+extra entry does not change the status). Nothing to do — just expect it to take
+as long as those runs.
+
 `verdict` also tears down: any pods this job created, and its scratch directory
 on the work claim.
 Budget exhaustion writes its own verdict and tears down for you. If anything

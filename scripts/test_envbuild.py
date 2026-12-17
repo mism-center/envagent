@@ -3142,6 +3142,173 @@ def _k8s_pod_owner():
     assert env["ENVBUILD_OWNER_POD_NAME"]["valueFrom"]["fieldRef"]["fieldPath"] == "metadata.name"
     assert env["ENVBUILD_OWNER_POD_UID"]["valueFrom"]["fieldRef"]["fieldPath"] == "metadata.uid"
 
+# ---------------------------------------------------------------- every entry point (mism-dev Repressilator)
+# The registry listed one libroadrunner run twice: the template the annotation
+# wrote (`<MODEL> <END_TIME>`, END_TIME default null) and the filled string the
+# agent verified. These pin the identity (bind), the proposal (argument default,
+# not a new command), the pinned-model finding, and the verdict-time entry checks.
+RR_NULL = [{"name": "MODEL", "default": "BIOMD0000000012_url.xml", "position": 1},
+           {"name": "END_TIME", "default": None, "position": 2}]
+RR_RUN = RR.replace("<MODEL>", "BIOMD0000000012_url.xml").replace("<END_TIME>", "10")
+
+@check("examples: bind ties a filled run to its template; batch flags are allowed; "
+       "another program binds to nothing")
+def _ex_bind():
+    filled = examples.fill_placeholders(RR, RR_ARGS)
+    assert examples.bind(RR, filled) == {"MODEL": "Malinzi2018.xml", "END_TIME": "10.0"}
+    assert examples.bind(RR, RR_RUN) == {"MODEL": "BIOMD0000000012_url.xml", "END_TIME": "10"}
+    assert examples.bind("xppaut k.ode", "xppaut -silent k.ode") == {}           # no blanks, flag added
+    assert examples.bind("xppaut k.ode", "cat k.ode") is None                     # another program
+    assert examples.bind(RR, "python -c 'print(1)'") is None                     # concrete token missing
+    assert examples.blanks_only(RR, RR_RUN)
+    assert not examples.blanks_only("xppaut k.ode", "xppaut -silent k.ode")
+
+@check("examples: pinned_argument fires when a blank defaults to the record's own model file "
+       "(source or model_files.master), not on an ordinary input")
+def _ex_pinned_argument():
+    root = _repo({"BIOMD0000000012_url.xml": "<sbml/>", "run.py": ""})
+    ep = {"command": RR, "command_template": RR, "arguments": RR_NULL, "source": "BIOMD0000000012_url.xml"}
+    pin = [f for f in examples.check_annotation(root, {"entry_points": [ep]}, [])
+           if f["code"] == "pinned_argument"]
+    assert pin and "<MODEL>" in pin[0]["detail"] and "<END_TIME>" not in pin[0]["detail"], pin
+    assert pin[0]["suggestion"].endswith("BIOMD0000000012_url.xml <END_TIME>"), pin[0]["suggestion"]
+    via_master = {"model_master": "BIOMD0000000012_url.xml", "entry_points": [{**ep, "source": None}]}
+    assert any(f["code"] == "pinned_argument" for f in examples.check_annotation(root, via_master, []))
+    plain = {"entry_points": [{"command": "python run.py <CFG>", "source": "run.py",
+                               "arguments": [{"name": "CFG", "default": "a.yaml", "position": 1}]}]}
+    assert not any(f["code"] == "pinned_argument" for f in examples.check_annotation(root, plain, []))
+    d = Path(tempfile.mkdtemp())
+    (d / "execution.yaml").write_text(json.dumps({"execution": {
+        "model_files": {"master": "BIOMD0000000012_url.xml"},
+        "entry_points": [{"command": RR, "arguments": RR_NULL, "source": "BIOMD0000000012_url.xml"}]}}))
+    ann = evidence.read_annotation(d)
+    assert ann["model_master"] == ann["entry_points"][0]["source"] == "BIOMD0000000012_url.xml", ann
+
+@check("driver: SET_ENTRYPOINT that fills an annotated template proposes the null-default blank, "
+       "not a new command")
+def _d_entry_corrections():
+    eps = [{"command": "python a.py"},
+           {"command": RR, "command_template": RR, "arguments": RR_NULL}]
+    c = driver.entry_corrections(eps, "python a.py", RR_RUN, "agent")
+    assert [x["field"] for x in c] == ["entry_points[1].arguments[END_TIME].default"], c
+    assert c[0]["was"] is None and c[0]["now"] == "10" and c[0]["outcome"] == "pending"
+    # every blank had a default: overriding one is not a correction
+    assert driver.entry_corrections([{"command": RR, "command_template": RR, "arguments": RR_ARGS}],
+                                    None, RR_RUN, "agent") == []
+    # a batch flag added to an annotated entry: the command, at that entry's index
+    c = driver.entry_corrections([{"command": "python a.py"}, {"command": "xppaut k.ode"}],
+                                 "xppaut k.ode", "xppaut -silent k.ode", "batch")
+    assert [(x["field"], x["now"]) for x in c] == [("entry_points[1].command", "xppaut -silent k.ode")], c
+    c = driver.entry_corrections(eps, "python a.py", "python other.py", "repo")
+    assert c[0]["field"] == "entry_points[0].command", c
+    # identity: an exact entry beats an earlier generic template that would also bind
+    eps_g = [{"command": "python <S>"}, {"command": "python a.py"}]
+    assert driver.primary_entry(eps_g, "python a.py") == (1, {})
+    assert driver.primary_entry([{"command": "python <S>"}], "python b.py") == (0, {"S": "b.py"})
+
+class _EntryClient(FakeClient):                    # pylint: disable=unused-argument
+    """Exit and log depend on what the pod runs: `broken.py` fails, the rest print a result."""
+
+    def wait_terminated(self, name, container, deadline, poll_s=2.0):
+        return (1 if "broken.py" in json.dumps(self.created[-1]) else 0), ""
+
+    def pod_log(self, name, container, tail_bytes=200_000):
+        return ("Traceback (most recent call last):\nModuleNotFoundError: No module named 'scipy'"
+                if "broken.py" in json.dumps(self.created[-1]) else "result 1.0")
+
+def _entry_job(eps, command, client):
+    """A verified job's state on a temp work claim, with the cluster faked."""
+    root = _repo({"BIOMD0000000012_url.xml": "<sbml/>", "broken.py": "import scipy\n", "ok.py": "print(1)\n",
+                  "plot.py": ""})
+    work = Path(tempfile.mkdtemp(prefix="envbuild-work-"))
+    cfg = driver.load_config(None)
+    cfg.set("paths", "outputs", str(Path(tempfile.mkdtemp(prefix="envbuild-out-"))))
+    cfg.set("builder", "work_mount", str(work))
+    cfg.set("builder", "models_mount", str(root.parent))
+    ann = {"entry_points": eps}
+    st = {"job_id": "job-ep", "model_id": "bench:rr", "repo": str(root), "annotation": ann,
+          "command": command, "spec": spec().to_dict(), "started_at": time.time(),
+          "annotation_findings": examples.check_annotation(root, ann, []),
+          "best": {"rung": "L3", "spec": spec().to_dict(), "image_ref": "reg/x@sha256:" + "b" * 64,
+                   "image_digest": "sha256:" + "b" * 64},
+          "last": {"ok": True, "failed_rung": None,
+                   "l3_claim": "ran clean; no declared file outputs to verify"}}
+    saved = driver.make_client
+    driver.make_client = lambda _cfg, _st: client
+    return cfg, st, work, saved
+
+@check("driver: a verified close runs every other annotated entry on the verified image; "
+       "the primary is reported, not re-run")
+def _d_check_entries():
+    eps = [{"command": RR_RUN, "command_template": RR, "arguments": RR_NULL,
+            "source": "BIOMD0000000012_url.xml"},
+           {"command": "python broken.py"},
+           {"command": "python plot.py <OUT>", "command_template": "python plot.py <OUT>", "arguments": []},
+           {"command": "python ok.py"},
+           {"command": "python gone.py"}]
+    client = _EntryClient()
+    cfg, st, work, saved = _entry_job(eps, RR_RUN, client)
+    try:
+        res = driver.check_entries(cfg, st, "verified")
+    finally:
+        driver.make_client = saved
+    assert [r["status"] for r in res] == ["verified", "failed", "skipped", "verified", "skipped"], res
+    assert res[4]["reason"].startswith("file_missing: gone.py"), res[4]
+    p = res[0]
+    assert p["primary"] and p["template"] == RR, p
+    assert p["bindings"] == {"MODEL": "BIOMD0000000012_url.xml", "END_TIME": "10"}, p
+    assert res[1]["failed_rung"] in ("L2", "L3") and res[1]["failure_class"], res[1]
+    assert "scipy" in res[1]["reason"], res[1]
+    assert res[2]["reason"] == "no default for <OUT>" and res[2]["command"] is None, res[2]
+    assert all(set(r) == set(res[0]) for r in res), "every row carries every key"
+    sent = json.dumps(client.created)
+    assert "roadrunner" not in sent and "plot.py" not in sent, "primary re-run or unrunnable entry run"
+    for m in client.created:                   # the same isolation as any verification pod
+        ps = m["spec"]
+        assert ps["automountServiceAccountToken"] is False
+        assert m["metadata"]["labels"].get("envbuild.io/network") == "deny"
+        assert not ps.get("initContainers") and len(ps["containers"]) == 1
+    subs = {vm["subPath"] for m in client.created for vm in m["spec"]["containers"][0]["volumeMounts"]
+            if vm["subPath"].startswith("job-ep/outputs")}
+    assert subs <= {"job-ep/outputs-e1", "job-ep/outputs-e3"} and "job-ep/outputs-e3" in subs, subs
+    assert st["entry_point_results"] is res and st["entry_check_seconds"] >= 0
+    n = len(client.created)
+    assert driver.check_entries(cfg, st, "verified") is res, "cached"
+    assert len(client.created) == n, "cached: nothing runs twice"
+    # a crash in the checks is recorded on the entry, never raised into the verdict write
+    st.pop("entry_point_results")
+    driver.make_client = lambda _cfg, _st: (_ for _ in ()).throw(KeyError("no kubeconfig"))
+    try:
+        res = driver.check_entries(cfg, st, "verified")
+    finally:
+        driver.make_client = saved
+    assert res[1]["status"] == "skipped" and res[1]["reason"].startswith("entry check error"), res[1]
+    shutil.rmtree(work, ignore_errors=True)
+
+@check("driver: any other close runs nothing; "
+       "a primary the annotation does not list is reported with template null")
+def _d_check_entries_unrun():
+    eps = [{"command": "python ok.py"}, {"command": "python broken.py"}]
+    client = _EntryClient()
+    cfg, st, work, saved = _entry_job(eps, "python demo.py", client)
+    st["last"] = {"ok": False, "failed_rung": "L3", "failure_class": "RUNTIME_ERROR"}
+    try:
+        res = driver.check_entries(cfg, st, "failed")
+    finally:
+        driver.make_client = saved
+    assert not client.created, "a non-verified close must not run anything"
+    assert res[0]["primary"] and res[0]["template"] is None and res[0]["status"] == "failed", res[0]
+    assert res[0]["failure_class"] == "RUNTIME_ERROR"
+    assert [(r["status"], r["reason"]) for r in res[1:]] == [("skipped", "job closed failed")] * 2, res
+    v = {k: None for k in record.VERDICT_REQUIRED if k != "entry_point_results"}
+    v.update(model_id="m", job_id="j", status="failed")
+    try:
+        record.write_verdict(str(work), v)
+        raise AssertionError("verdict without entry_point_results accepted")
+    except record.RecordError:
+        pass
+    shutil.rmtree(work, ignore_errors=True)
+
 # ---------------------------------------------------------------- report
 if __name__ == "__main__":
     for line in PASSED:

@@ -755,9 +755,13 @@ def read_annotation(path: str | Path) -> dict:
             "arguments": args,
             "default_output_location": _unwrap(e.get("default_output_location")),
             "expected_runtime_s": float(own) if own not in (None, "") else typical,
+            # The file this entry exists to run; a blank defaulting to it is
+            # the record's own model, not an input (`pinned_argument`).
+            "source": _unwrap(e.get("source")),
         })
     return {
         "model_name": _unwrap((merged.get("model") or {}).get("name")),
+        "model_master": _unwrap((_unwrap(ex.get("model_files")) or {}).get("master")),
         "language": _unwrap((ex.get("language") or {}).get("name") if isinstance(ex.get("language"), dict)
                             else ex.get("language")),
         "language_version": language_version(ex.get("language")),
