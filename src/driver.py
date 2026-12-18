@@ -99,6 +99,7 @@ def load_config(path: str | None) -> configparser.ConfigParser:
         "budgets": {"max_attempts": "5", "wall_clock_s": "1200",
                     "build_timeout_s": "600", "verify_timeout_s": "180",
                     "l3_timeout_s": "600", "l3_timeout_max_s": "1800",
+                    "entry_check_budget_s": "14400",
                     "max_infra_retries": "2",
                     "max_image_bytes": str(8 * 1024 ** 3),
                     "max_context_bytes": str(256 * 1024 ** 2)},
@@ -1810,7 +1811,7 @@ def check_entries(cfg, state: dict, status: str) -> list[dict]:
                           failure_class=None if verified else last.get("failure_class"))
     unusable = {f["entry"]: f"{f['code']}: {f.get('detail')}" for f in state.get("annotation_findings") or []
                 if f.get("code") in ("not_a_command", "file_missing")}
-    budget = cfg.getint("budgets", "entry_check_budget_s", fallback=1800)
+    budget = cfg.getint("budgets", "entry_check_budget_s")
     started, verifier, results = time.time(), None, []
     for i, e in enumerate(eps):
         if i == pi:

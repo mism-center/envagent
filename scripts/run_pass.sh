@@ -9,7 +9,8 @@
 # No model names -> every model in bench/holdout_manifest.yaml, in order.
 # Env: OUT (log dir, default ~/.cache/envbuild/<run-id> -- not /tmp, which a
 #      reboot empties mid-pass), MODELS_PVC (default envbuild-bench-models),
-#      CAP (seconds per Job, default 7200), NO_MEMORY=1 (search trial: the
+#      CAP (seconds per Job, default 21600: wall_clock_s + config.ini's
+#      entry_check_budget_s + one attempt's overrun), NO_MEMORY=1 (search trial: the
 #      Job ignores remembered specs), NS (namespace, default `default`),
 #      TUNING (the tuning ConfigMap -- AI_MODEL etc. -- default envbuild-tuning).
 set -uo pipefail
@@ -17,7 +18,7 @@ set -uo pipefail
 : "${KUBECONFIG:?export KUBECONFIG first}"
 RUN_ID=$1; IMG=$2; shift 2
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-OUT=${OUT:-$HOME/.cache/envbuild/$RUN_ID}; NS=${NS:-default}; CAP=${CAP:-7200}
+OUT=${OUT:-$HOME/.cache/envbuild/$RUN_ID}; NS=${NS:-default}; CAP=${CAP:-21600}
 mkdir -p "$OUT"
 if [ $# -gt 0 ]; then MODELS="$*"; else
   MODELS=$(python3 -c "
