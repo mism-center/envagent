@@ -92,7 +92,20 @@ Notes on the load-bearing fields:
   reading of the repo; `outcome` ∈ `verified | helped | rejected | unverified`
   is assigned by the ladder. `verified`/`helped` ones are also written to
   `jobs/<job>/annotation-patch.yaml`. **`annotation_findings[]`** are the
-  `init`-time checks that motivated them.
+  `init`-time checks that motivated them. A `SET_ENTRYPOINT` that only fills an
+  annotated template's blanks is recorded per blank that had no default --
+  `entry_points[i].arguments[NAME].default` -- not as a new `command`.
+- **verdict `entry_point_results[]`** — one row per annotated entry point, in
+  annotation order (plus the primary first when the annotation does not list
+  it): `{template, command, bindings, primary, status, failed_rung,
+  failure_class, l3_claim, reason, duration_s}`. `template` is the annotation's
+  own text (`null` for an unlisted primary), `bindings` the value each
+  `<BLANK>` took. `status` ∈ `verified | weak | failed | skipped`. The primary
+  is the ladder's result, not re-run; on a `verified` close every other entry
+  runs L2–L3 on the verified image within `entry_check_budget_s`; any other
+  close runs nothing (`skipped`, `reason: job closed <status>`). An extra
+  entry's failure does not change the job's `status`. Consumers match on
+  `template`, never on the filled `command`.
 
 - **`error_signature`** — sha256 over normalised salient stderr lines (absolute
   paths, hashes, line numbers, temp dirs, versions and timestamps stripped; see
@@ -157,8 +170,9 @@ contain in terms a human can diff; the revision names the code that was mounted.
 Model code is mounted at run time, so a code change invalidates verification but
 not the build — which is exactly what makes `envbuild reverify` cheap: replay
 L2–L3 against the existing image, skip L0 and L1 entirely. `attempts` counts
-`search_seconds` is `duration_s` net of infra time and of `l3_seconds` (time the
-example itself ran at L3) — the number the wall-clock budget actually saw.
+`search_seconds` is `duration_s` net of infra time, of `l3_seconds` (time the
+example itself ran at L3) and of the verdict-time entry checks — the number the
+wall-clock budget actually saw.
 **`spec_source`** (attempt rows and verdicts) — `evidence` (drafted from the repo scan), `memory`
 (attempt 1 started from a prior verified spec for this model; verdicts carry **`memory_job_id`**),
 `search` (every later attempt). The scorer reports successes-from-memory separately. **`annotation_corrections[]`**

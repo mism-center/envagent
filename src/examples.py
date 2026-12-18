@@ -118,20 +118,80 @@ def has_placeholder(command: str) -> bool:
 _HOLE = re.compile(r"<([A-Za-z_][\w ]*)>")
 
 
-def fill_placeholders(command: str, arguments: list) -> str:
-    """`... <MODEL> <END_TIME>` with the annotation's positional `arguments`
-    defaults: by name when one matches, else in position order. Unchanged when
-    any blank has no default -- a guessed value is worse than a refusal."""
+def hole_args(command: str, arguments: list) -> list[tuple[str, dict | None]]:
+    """Each `<BLANK>` of `command`, in order, with the positional argument that
+    fills it: by name when one matches, else in position order, else None.
+    One mapping shared by everything that fills or reads a blank, so
+    `fill_placeholders` and the correction that records a filled value can
+    never disagree about which argument a blank is."""
     holes = _HOLE.findall(command or "")
     pos = sorted((a for a in arguments or [] if isinstance(a, dict) and (a.get("position") or 0) >= 1),
                  key=lambda a: a["position"])
     by_name = {str(a.get("name")).strip("<>"): a for a in pos}
-    picks = [by_name.get(h) or (pos[i] if i < len(pos) else None) for i, h in enumerate(holes)]
-    if not holes or any(a is None or a.get("default") in (None, "") for a in picks):
+    return [(h, by_name.get(h) or (pos[i] if i < len(pos) else None)) for i, h in enumerate(holes)]
+
+
+def fill_placeholders(command: str, arguments: list) -> str:
+    """`... <MODEL> <END_TIME>` with the annotation's positional `arguments`
+    defaults: by name when one matches, else in position order. Unchanged when
+    any blank has no default -- a guessed value is worse than a refusal."""
+    picks = hole_args(command, arguments)
+    if not picks or any(a is None or a.get("default") in (None, "") for _, a in picks):
         return command
-    for h, a in zip(holes, picks):
+    for h, a in picks:
         command = command.replace(f"<{h}>", shlex.quote(str(a["default"])), 1)
     return command
+
+
+def bind(template: str, command: str) -> dict | None:
+    """`{BLANK: value}` when `command` is the annotated `template` run as
+    written -- same program, every concrete token present in order, each
+    `<BLANK>` filled -- else None. `{}` for a template with no blanks.
+
+    This is what ties a verified run back to the entry it came from: the
+    registry matched the filled string against the template and, finding no
+    match, listed the same libroadrunner run twice (mism-dev Repressilator).
+    `annotated_run` stays the looser grounding test (tokens in any order).
+
+    ponytail: a blank takes the next unused token, so an extra flag inserted
+    *before* a blank binds to it (`prog <F>` vs `prog -q f`). No corpus entry
+    does that; skip leading `-` tokens if one ever does."""
+    a, b = _toks(template), _toks(command)
+    if not (a and b) or a[0] != b[0]:
+        return None
+    out, j = {}, 1
+    for t in a[1:]:
+        hole = _HOLE.fullmatch(t)
+        if hole:
+            if j >= len(b):
+                return None
+            out[hole.group(1)] = b[j]
+            j += 1
+            continue
+        while j < len(b) and b[j] != t:          # extra tokens (batch flags) are allowed
+            j += 1
+        if j >= len(b):
+            return None
+        j += 1
+    return out
+
+
+def blanks_only(template: str, command: str) -> bool:
+    """`command` differs from `template` only in what fills its blanks: no
+    flag added, nothing dropped. Then the proposal against the annotation is
+    the blank values, not a new command."""
+    return bind(template, command) is not None and len(_toks(template)) == len(_toks(command))
+
+
+def pinned_holes(entry: dict, master: str | None = None) -> list[str]:
+    """Blanks whose default is the record's own model file -- the entry's
+    `source` or `model_files.master`. That is not an input: a caller who
+    passes another file is running a different model under this record's
+    name. The annotation should write the file into the command."""
+    own = {str(x) for x in (entry.get("source"), master) if x}
+    return [h for h, a in hole_args(entry.get("command_template") or entry.get("command") or "",
+                                    entry.get("arguments") or [])
+            if a is not None and str(a.get("default")) in own]
 
 
 def _file_token(command: str) -> str | None:
@@ -399,6 +459,8 @@ def check_annotation(root: str | Path, ann: dict, examples: list[dict]) -> list[
       needs_workdir    -- the script opens files relative to its own directory
       headline_missing -- the README's first example is not among the entries
       no_entry_points  -- the annotation declares none, but the repo has examples
+      pinned_argument  -- a `<BLANK>` defaults to the record's own model file;
+                          it belongs in the command, not among the inputs
     """
     root = Path(root)
     entries = [e.get("command") or "" for e in (ann.get("entry_points") or [])]
@@ -407,6 +469,18 @@ def check_annotation(root: str | Path, ann: dict, examples: list[dict]) -> list[
         findings.append({"code": "no_entry_points", "entry": None,
                          "detail": "annotation declares no entry points",
                          "suggestion": examples[0]["command"]})
+    for e in ann.get("entry_points") or []:
+        template = e.get("command_template") or e.get("command") or ""
+        pinned = pinned_holes(e, ann.get("model_master"))
+        if pinned:
+            inlined = template
+            for h, a in hole_args(template, e.get("arguments") or []):
+                if h in pinned:
+                    inlined = inlined.replace(f"<{h}>", shlex.quote(str(a["default"])), 1)
+            findings.append({"code": "pinned_argument", "entry": template,
+                             "detail": "argument " + ", ".join(f"<{h}>" for h in pinned)
+                                       + " is the record's own model file, not an input",
+                             "suggestion": inlined})
     for cmd in entries:
         if not is_command(cmd):
             findings.append({"code": "not_a_command", "entry": cmd, "detail": "not runnable as written",

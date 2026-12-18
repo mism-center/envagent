@@ -91,6 +91,10 @@ class K8sVerifier:
         self.code_ref = code_ref
         self.docker_config_secret = docker_config_secret
         self.memory = memory
+        # Where a run's outputs land on the work claim. The entry checks at
+        # verdict time give each extra entry its own leaf, so one entry cannot
+        # pass `expect_outputs` on files another run left behind.
+        self.outputs_leaf = "outputs"
         self._pods: list[str] = []
 
     # -- preflight -------------------------------------------------------
@@ -149,12 +153,12 @@ class K8sVerifier:
             labels[_DENY_NET_LABEL[0]] = _DENY_NET_LABEL[1]
 
         self._job_dir("inputs")
-        self._job_dir("outputs")
+        self._job_dir(self.outputs_leaf)
         mounts = [
             {"name": "work", "mountPath": mount.input_path,
              "subPath": self._job_sub("inputs")},
             {"name": "work", "mountPath": mount.output_path,
-             "subPath": self._job_sub("outputs")},
+             "subPath": self._job_sub(self.outputs_leaf)},
         ]
         volumes = [{"name": "work",
                     "persistentVolumeClaim": {"claimName": self.work_pvc}}]
@@ -242,7 +246,7 @@ class K8sVerifier:
         to be -- an absolute `/outputs/r.json` in a job whose contract says
         `/results` is confusing in a row nobody can re-run.
         """
-        root = self.work_mount / self._job_sub("outputs")
+        root = self.work_mount / self._job_sub(self.outputs_leaf)
         if not root.is_dir():
             return []
         return sorted(str(p.relative_to(root)) for p in root.rglob("*"))[:100]
@@ -250,7 +254,7 @@ class K8sVerifier:
     def fetch_outputs(self, job_id: str) -> bytes:
         """Tar of everything the run wrote, for whoever collects results."""
         self._assert_job(job_id)
-        root = self.work_mount / self._job_sub("outputs")
+        root = self.work_mount / self._job_sub(self.outputs_leaf)
         if not root.is_dir():
             return b""
         buf = io.BytesIO()

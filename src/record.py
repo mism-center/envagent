@@ -38,6 +38,8 @@ VERDICT_REQUIRED = (
     "run", "charged_attempts", "lockfile_sha256",
     "spec_source", "memory_job_id",
     "entrypoint_used", "entrypoint_source", "annotation_corrections",
+    # every annotated entry point, run or skipped, against this image.
+    "entry_point_results",
 )
 
 VALID_STATUS = ("verified", "failed", "escalated", "budget_exhausted", "error")
